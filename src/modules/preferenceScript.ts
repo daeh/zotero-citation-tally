@@ -244,6 +244,7 @@ export function validateDatabaseOrderUI(window: Window, andSave: boolean = true)
 
   if (!andSave || !validation.valid) return
   setPref('databaseOrder', validation.databases.join(','))
+  syncTitleLookupToggle(window)
   // Someone saving an order that includes Semantic Scholar on a runtime that
   // can't support it should hear about it right away, not at the next startup.
   if (validation.databases.includes(SEMANTIC_SCHOLAR_DATABASE)) notifySemanticScholarUnavailable()
@@ -259,6 +260,18 @@ export function registerPrefsScripts(_window: Window) {
     addon.data.prefs.window = _window
   }
   bindPrefEvents()
+}
+
+function syncTitleLookupToggle(window: Window): void {
+  const toggle = byId<XULCheckboxElement>(window, `${prefPrefix}-semanticScholarTitleLookup`)
+  if (!toggle) return
+  toggle.checked = getPref('semanticScholarTitleLookup') === true
+  toggle.disabled =
+    !isSemanticScholarAvailable() ||
+    !(getPref('databaseOrder') || '')
+      .split(',')
+      .map((x) => x.trim())
+      .includes(SEMANTIC_SCHOLAR_DATABASE)
 }
 
 function bindPrefEvents() {
@@ -279,5 +292,10 @@ function bindPrefEvents() {
     Zotero.ItemTreeManager.refreshColumns()
   })
 
+  syncTitleLookupToggle(window)
+  byId<XULCheckboxElement>(window, `${prefPrefix}-semanticScholarTitleLookup`)?.addEventListener('command', () => {
+    const toggle = byId<XULCheckboxElement>(window, `${prefPrefix}-semanticScholarTitleLookup`)
+    if (toggle && !toggle.disabled) setPref('semanticScholarTitleLookup', toggle.checked)
+  })
   bindApiKeyField(window)
 }

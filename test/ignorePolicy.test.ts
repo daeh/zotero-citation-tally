@@ -39,9 +39,18 @@ test('success never writes an ignore entry', () => {
 test('the policy is total over LookupStatus', () => {
   // Adding a status without deciding its cache policy is the failure this
   // guards: the `default` arm would silently give it 'none'.
-  const all: LookupStatus[] = ['success', 'not_found', 'no_identifier', 'rate_limited', 'transient_error', 'api_error']
+  const all: LookupStatus[] = [
+    'success',
+    'no_title_match',
+    'not_found',
+    'no_identifier',
+    'rate_limited',
+    'transient_error',
+    'api_error',
+  ]
   const expected: Record<LookupStatus, string> = {
     success: 'none',
+    no_title_match: 'none',
     not_found: 'persistent',
     no_identifier: 'session',
     rate_limited: 'none',

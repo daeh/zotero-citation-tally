@@ -34,6 +34,17 @@ export function escapeRegExp(text: string): string {
  */
 export function buildCitationLinePatterns(databaseTitles: readonly string[]): RegExp[] {
   const titlePattern = `(?:${databaseTitles.map((title) => escapeRegExp(title.trim())).join('|')})`
+  const legacy =
+    databaseTitles
+      .flatMap((title) => {
+        if (title === 'Crossref') return ['Crossref/DOI']
+        if (title === 'INSPIRE') return ['Inspire/DOI', 'Inspire/arXiv']
+        if (title === 'Semantic Scholar' || title === 'SemanticScholar')
+          return ['Semantic Scholar/DOI', 'Semantic Scholar/arXiv']
+        return []
+      })
+      .map(escapeRegExp)
+      .join('|') || '(?!)'
   const date = String.raw`\[\d{4}-\d{1,2}-\d{1,2}\]`
 
   return [
@@ -50,10 +61,7 @@ export function buildCitationLinePatterns(databaseTitles: readonly string[]): Re
     new RegExp(String.raw`^\d+ citations \(${titlePattern}\)`, 'i'),
     new RegExp(String.raw`^\d+ citations \(${titlePattern}\) ${date}`, 'i'),
     // Pre-localization names, which were never translated.
-    new RegExp(
-      String.raw`^\d+ citations \((?:Crossref\/DOI|Inspire\/DOI|Inspire\/arXiv|Semantic Scholar\/DOI|Semantic Scholar\/arXiv)\) ${date}`,
-      'i',
-    ),
+    new RegExp(String.raw`^\d+ citations \((?:${legacy})\) ${date}`, 'i'),
   ]
 }
 

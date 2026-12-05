@@ -76,6 +76,11 @@ jobs:
           [ -n "$bin" ] || { echo "::error::No Zotero binary in $url"; exit 1; }
           echo "ZOTERO_PLUGIN_ZOTERO_BIN_PATH=$bin" >> "$GITHUB_ENV"
       - name: Run Zotero runtime smoke
+        env:
+          # Zotero is installed above and xvfb-run owns the display below.
+          # Scaffold 1.x otherwise starts a second Xvfb without retaining it
+          # for disposal, keeping Node alive after the tests and Zotero exit.
+          ZOTERO_SETUP_COMPLETE: "1"
         # Zotero is a GUI application. With no X display it never starts, so
         # the scaffold blocks forever waiting for a debugger port that never
         # opens and the job burns its whole timeout in silence -- no error, no
@@ -89,11 +94,9 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/zotero-test.log"
-          xvfb-run -a yarn test 2>&1 | tee "$log"
-          # Scaffold 0.9.4 exits 0 whenever Zotero closes without a failure
-          # count, including when it exits before reporting any result. Require
-          # the reporter's success-form completion line, printed only on the
-          # final `end` event with zero failures.
+          # Fail before the job timeout so the failure-artifact step can run.
+          timeout --kill-after=30s 5m xvfb-run -a yarn test --no-watch 2>&1 | tee "$log"
+          # Require an actual passing test report as well as a successful exit.
           grep -Eq 'Test run completed - [1-9][0-9]* passed$' "$log" \
             || { echo "::error::The Zotero test run never reported a completed, passing run"; exit 1; }
       - name: Preserve Zotero test profile and logs
@@ -103,7 +106,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: zotero-runtime-logs
-          path: .scaffold/test
+          path: |
+            .scaffold/test
+            ${{ runner.temp }}/zotero-test.log
           include-hidden-files: true
           if-no-files-found: ignore
 

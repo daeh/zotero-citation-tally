@@ -148,9 +148,6 @@ function isCitationDataOutdated(item: Zotero.Item): [boolean, string] {
   }
 
   const extra = item.getField('extra')
-  if (!extra) {
-    return [true, 'no_extra_field']
-  }
 
   // A stamp on the cutoff date still counts as current. Temporal handles the
   // month-end arithmetic.
@@ -160,12 +157,21 @@ function isCitationDataOutdated(item: Zotero.Item): [boolean, string] {
 
   // Get item identifier to determine which databases are applicable
   const identifier = Helpers.getItemIdentifier(item)
-  if (!identifier) {
-    return [false, 'no_identifier']
+  const titleOnly = !identifier && Helpers.titleLookupEnabled()
+  if (!identifier && !titleOnly) return [false, 'no_identifier']
+  if (titleOnly) {
+    const record = Helpers.titleRecord(item)
+    const title = item.getField('title') || ''
+    if (record && record.title !== title) return [true, 'title_changed']
+    if (!title.trim()) return [false, 'no_identifier']
+    if (!Helpers.titleRetryDue(item)) return [false, 'title_retry_pending']
+    if (!record?.matched) return [true, 'title_unmatched']
   }
 
+  if (!extra) return [true, 'no_extra_field']
+
   // Check if this is an arXiv DOI (which Crossref won't have data for)
-  const isArxivDoi = identifier.type === 'doi' && identifier.id.includes('arXiv')
+  const isArxivDoi = identifier?.type === 'doi' && identifier.id.includes('arXiv')
 
   // Get ignored items data to filter out blocked databases
   const ignoredItemsData = parseIgnoreStore(getPref('ignoredItems')).entries
@@ -195,17 +201,17 @@ function isCitationDataOutdated(item: Zotero.Item): [boolean, string] {
   // Check each database individually
   for (const database of databases) {
     // Skip databases that don't support this identifier type
-    if (!isDatabaseApplicable(database, identifier.type, isArxivDoi)) {
+    if (titleOnly ? database !== 'semanticscholar' : !isDatabaseApplicable(database, identifier!.type, isArxivDoi)) {
       if (isArxivDoi) {
         reasons.push(`${database}_not_applicable_for_arxiv_doi`)
       } else {
-        reasons.push(`${database}_not_applicable_for_${identifier.type}`)
+        reasons.push(`${database}_not_applicable_for_${identifier?.type}`)
       }
       continue
     }
 
     // Skip if this database is currently blocked for this item
-    if (ignoredItemsData[database]?.[itemKey]) {
+    if (!titleOnly && ignoredItemsData[database]?.[itemKey]) {
       const itemData = ignoredItemsData[database][itemKey]
       const shouldRetry = shouldRetryIgnoredItem(itemData, Temporal.Now.instant())
       if (!shouldRetry) {
@@ -299,15 +305,15 @@ async function getItemsNeedingUpdate(): Promise<Zotero.Item[]> {
     }
     regularItemCount++
 
-    // Skip items without DOI or arXiv ID
+    // Include identifier-free items only when title lookup is enabled.
     const identifier = Helpers.getItemIdentifier(item)
-    if (!identifier) {
+    if (!identifier && !Helpers.titleLookupEnabled()) {
       continue
     }
-    itemsWithIdentifierCount++
+    if (identifier) itemsWithIdentifierCount++
 
     // Skip items that are ignored for autoupdate (respects time-based retry logic)
-    if (isItemIgnoredForAutoupdate(item.id)) {
+    if (identifier && isItemIgnoredForAutoupdate(item.id)) {
       ignoredItemCount++
       continue
     }
@@ -346,7 +352,7 @@ async function getItemsNeedingUpdate(): Promise<Zotero.Item[]> {
   // Sort by date added (newest first)
   itemsNeedingUpdate.sort(compareByDateAddedDesc)
 
-  return itemsNeedingUpdate
+  return Helpers.orderTitleItems(itemsNeedingUpdate, Helpers.getDatabasePrefArray())
 }
 
 function checkIfRunnable(): boolean {

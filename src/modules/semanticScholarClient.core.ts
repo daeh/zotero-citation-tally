@@ -308,7 +308,7 @@ export class SemanticScholarClientCore {
     paperId: string,
     ctx: AttemptMode,
     callerSignal?: AbortSignal,
-    opts?: { maxRetries?: number },
+    opts?: { maxRetries?: number; title?: string },
   ): Promise<S2Result> {
     try {
       return await this.dispatch(paperId, ctx, callerSignal, opts)
@@ -323,12 +323,15 @@ export class SemanticScholarClientCore {
     paperId: string,
     ctx: AttemptMode,
     callerSignal?: AbortSignal,
-    opts?: { maxRetries?: number },
+    opts?: { maxRetries?: number; title?: string },
   ): Promise<S2Result> {
     const maxRetries = opts?.maxRetries ?? this.cfg.maxRetries
     const identity = this.identityFor(ctx)
     const waitSignal = this.composeWaitSignal(callerSignal)
-    const url = `${this.deps.paperBaseUrl}/${paperId}?${S2_FIELDS}`
+    const url =
+      opts?.title === undefined
+        ? `${this.deps.paperBaseUrl}/${paperId}?${S2_FIELDS}`
+        : `${this.deps.paperBaseUrl}/search/match?query=${encodeURIComponent(opts.title)}&${S2_FIELDS}`
 
     let sawAuthFailure = false // a 403 immediately before this attempt, in this operation
     let authEpochAtFirstFailure = 0
@@ -451,7 +454,20 @@ export class SemanticScholarClientCore {
     identifiers: readonly ItemIdentifier[],
     callerSignal?: AbortSignal,
   ): Promise<LookupResult> {
-    const refs = toS2PaperRefs(identifiers)
+    return this.lookupCount(identifiers, callerSignal)
+  }
+
+  lookupTitleCount(title: string, callerSignal?: AbortSignal): Promise<LookupResult> {
+    return this.lookupCount([], callerSignal, title)
+  }
+
+  private async lookupCount(
+    identifiers: readonly ItemIdentifier[],
+    callerSignal?: AbortSignal,
+    title?: string,
+  ): Promise<LookupResult> {
+    const refs: { paperId: string }[] = toS2PaperRefs(identifiers)
+    if (refs.length === 0 && title?.trim()) refs.push({ paperId: '' })
     if (refs.length === 0) return { count: -1, status: 'no_identifier', message: 'No usable identifier' }
 
     let sawTransient = false
@@ -464,7 +480,7 @@ export class SemanticScholarClientCore {
       let advance = false // move to the next identifier
 
       while (!advance) {
-        const result = await this.requestS2(ref.paperId, ctx, callerSignal)
+        const result = await this.requestS2(ref.paperId, ctx, callerSignal, { title })
 
         if (result.kind === 'aborted') throw new DOMException('Semantic Scholar lookup aborted', 'AbortError')
         if (result.kind === 'transient') {
@@ -493,13 +509,22 @@ export class SemanticScholarClientCore {
           // Anonymous only. A service condition, not a property of this item.
           return { count: -1, status: 'transient_error', message: `Unexpected anonymous ${status}` }
         }
+        if (status === 404 && title !== undefined) return { count: -1, status: 'no_title_match' }
         if (status === 404) {
           sawNotFound = true
           advance = true
           break
         }
         if (status >= 200 && status < 300) {
-          const count = parseCitationCount(result.bodyText)
+          let body = result.bodyText
+          if (title !== undefined) {
+            try {
+              body = JSON.stringify(JSON.parse(body)?.data?.[0]) ?? ''
+            } catch {
+              body = ''
+            }
+          }
+          const count = parseCitationCount(body)
           if (count !== null) return { count, status: 'success' }
           sawTransient = true // malformed 2xx is a protocol failure, not "not found"
           advance = true

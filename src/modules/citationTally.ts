@@ -26,6 +26,7 @@ import { getLocaleID, getString } from '../utils/locale'
 import { debugLog } from '../utils/log'
 import { reserveSlot } from '../utils/pacing'
 import { getPref, setPref } from '../utils/prefs'
+import { deferTitleItems, parseTitleHistory, serializeTitleHistory, titleRetryDue } from '../utils/titleLookup'
 
 import { effectiveDatabases, semanticScholarUnavailableResult } from './citationTypes'
 import { notifySemanticScholarUnavailable } from './degradedNotice'
@@ -334,6 +335,12 @@ class IgnoredItemsManager {
   }
 
   static cleanupNonExistentItems(): void {
+    const history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
+    for (const id of Object.keys(history)) {
+      const item = Zotero.Items.get(Number(id))
+      if (!item || item.deleted) delete history[id]
+    }
+    setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
     const data = this.loadPersistentData()
     let modified = false
 
@@ -590,6 +597,28 @@ function unregisterWindowThemeListener(win: Window): void {
 }
 
 class Helpers {
+  static titleLookupEnabled(): boolean {
+    return (
+      getPref('semanticScholarTitleLookup') === true &&
+      this.getDatabasePrefArray().includes('semanticscholar') &&
+      isSemanticScholarAvailable()
+    )
+  }
+
+  static titleRecord(item: Zotero.Item) {
+    return parseTitleHistory(getPref('semanticScholarTitleHistory'))[String(item.id)]
+  }
+
+  static titleRetryDue(item: Zotero.Item): boolean {
+    return titleRetryDue(this.titleRecord(item), item.getField('title') || '', Temporal.Now.instant())
+  }
+
+  static orderTitleItems(items: Zotero.Item[], databases: string[]): Zotero.Item[] {
+    return this.titleLookupEnabled() && databases.includes('semanticscholar')
+      ? deferTitleItems(items, (item) => this.getAllItemIdentifiers(item).length === 0)
+      : items
+  }
+
   /**
    * Get all possible identifiers from item (for fallback when primary fails)
    * @param item Zotero item
@@ -1079,7 +1108,7 @@ function updateItems(items: Zotero.Item[], operations?: string[] | string, silen
 
   resetState()
   totalItems = regularItems.length
-  itemsToUpdate = regularItems
+  itemsToUpdate = Helpers.orderTitleItems(regularItems, databases)
 
   if (!silent) {
     // Create progress window
@@ -1159,8 +1188,13 @@ async function updateItem(
     }
 
     const data: CountArray = []
+    let titleUpdated = false
     for (const operation of databases) {
-      if (isAutoUpdate && IgnoredItemsManager.isIgnored(item.id, operation, true)) {
+      const titleOnly =
+        operation === 'semanticscholar' &&
+        Helpers.titleLookupEnabled() &&
+        Helpers.getAllItemIdentifiers(item).length === 0
+      if (isAutoUpdate && !titleOnly && IgnoredItemsManager.isIgnored(item.id, operation, true)) {
         debugLog(`Citation debug - Skipping ${operation} for item ${item.id} (marked as ignored)`)
         continue
       }
@@ -1174,7 +1208,16 @@ async function updateItem(
         result = await DBInterface.getInspireCountEnhanced(item)
         displayName = getOperationName(operation)
       } else if (operation === 'semanticscholar') {
-        result = await DBInterface.getSemanticScholarCountEnhanced(item)
+        if (titleOnly) {
+          result = await lookupItemTitle(item, isAutoUpdate)
+        } else {
+          result = await DBInterface.getSemanticScholarCountEnhanced(item)
+          if (result.status === 'success') {
+            const history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
+            delete history[String(item.id)]
+            setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
+          }
+        }
         displayName = getOperationName(operation)
       } else {
         continue
@@ -1185,12 +1228,13 @@ async function updateItem(
 
       if (result.status === 'success' && result.count >= 0) {
         IgnoredItemsManager.clearIgnoredItem(item.id, operation)
-        data.push({ title: displayName, count: result.count })
+        if (titleOnly) titleUpdated = true
+        else data.push({ title: displayName, count: result.count })
       } else {
         // Only an authoritative not-found is persistent; a missing identifier is
         // cached for the session. Provider failures record nothing -- see
         // `getIgnorePolicy`.
-        const policy = getIgnorePolicy(result.status, isAutoUpdate)
+        const policy = titleOnly ? 'none' : getIgnorePolicy(result.status, isAutoUpdate)
         if (policy === 'session') {
           IgnoredItemsManager.markAsIgnored(item.id, operation, 'no_identifier', false)
         } else if (policy === 'persistent') {
@@ -1205,11 +1249,53 @@ async function updateItem(
       await Core.setCitationCount(item, data)
       return true
     }
+    return titleUpdated
   } catch (e) {
     if (isErrorNamed(e, 'AbortError')) throw e
     ztoolkit.log('Error updating citation count for item', e)
   }
   return false
+}
+
+/** Look up the captured title, with retry history isolated from identifier lookups. */
+async function lookupItemTitle(item: Zotero.Item, automatic: boolean): Promise<LookupResult> {
+  const title = item.getField('title') || ''
+  const id = String(item.id)
+  let history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
+  const previous = history[id]
+  if (previous && previous.title !== title) {
+    const extra = item.getField('extra') || ''
+    const { kept } = stripCitationLines(extra.split('\n'), [getOperationName('semanticscholar')])
+    if (kept.join('\n') !== extra) {
+      item.setField('extra', kept.join('\n'))
+      await item.saveTx()
+    }
+    history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
+    history[id] = { title, matched: false }
+    setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
+  }
+  if (!title.trim()) return { count: -1, status: 'no_identifier' }
+  if (automatic && !titleRetryDue(history[id], title, Temporal.Now.instant()))
+    return { count: -1, status: 'no_title_match' }
+  if (!history[id] || history[id].title !== title) {
+    history[id] = { title, matched: false }
+    setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
+  }
+  const result = await getSemanticScholarClient().lookupTitleCount(title)
+  if (!addon.data.alive || (item.getField('title') || '') !== title || Helpers.getAllItemIdentifiers(item).length > 0) {
+    return { count: -1, status: 'transient_error', message: 'Item changed during title lookup' }
+  }
+  if (result.status === 'success') {
+    await Core.setCitationCount(item, [{ title: getOperationName('semanticscholar'), count: result.count }])
+  }
+  history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
+  if (result.status === 'success') history[id] = { title, matched: true }
+  if (result.status === 'no_title_match') {
+    const count = history[id]?.title === title ? (history[id].noMatch?.count ?? 0) + 1 : 1
+    history[id] = { title, matched: false, noMatch: { count, lastChecked: Temporal.Now.instant().toString() } }
+  }
+  setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
+  return result
 }
 
 class BasicRegistrar {
@@ -1243,14 +1329,20 @@ class UIRegistrar {
         // on every call, and fetched the parent item from the database for
         // attachments and notes -- all purely diagnostic.
         const result = Core.getCitationCountForColumn(item)
-        // Return JSON string that renderCell will parse
-        return result ? JSON.stringify(result) : ''
+        // Avoid Zotero's empty-value sorting, which puts blanks first descending.
+        return result ? JSON.stringify(result) : '-'
       },
       // iconPath: 'chrome://zotero/skin/citations.png',
       renderCell(index, data: any, column, isFirstColumn, doc) {
         const span = doc.createElement('span')
         span.className = `cell ${column.className}`
         span.style.textAlign = 'center'
+
+        if (!data || data === '-') {
+          // Inherit the neutral cell text color, including in colored-count mode.
+          span.innerText = '-'
+          return span
+        }
 
         // Parse JSON data if it's a string
         let parsedData: { counts: string[]; databases: string[] } | null = null
@@ -1262,9 +1354,6 @@ class UIRegistrar {
             span.innerText = data
             return span
           }
-        } else if (!data) {
-          span.innerText = ''
-          return span
         }
 
         // Create colored spans for each count

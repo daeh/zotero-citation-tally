@@ -619,3 +619,47 @@ test('Retry-After header is honored as a floor on 429', async () => {
   assert.deepEqual(await core.lookupSemanticScholarCount(oneDoi), { count: 5, status: 'success' })
   assert.equal(state.clock, 10_000)
 })
+
+test('title lookup sends only the encoded title and citationCount, accepting any returned match', async () => {
+  const { core, state } = makeCore({
+    script: [
+      { status: 200, body: JSON.stringify({ data: [{ title: 'Different title', matchScore: 0, citationCount: 0 }] }) },
+    ],
+  })
+  assert.deepEqual(await core.lookupTitleCount('A & B? café'), { count: 0, status: 'success' })
+  const url = new URL(state.calls[0].url)
+  assert.equal(url.pathname, '/graph/v1/paper/search/match')
+  assert.equal(url.searchParams.get('query'), 'A & B? café')
+  assert.equal(url.searchParams.get('fields'), 'citationCount')
+})
+
+test('title misses, missing input and malformed responses are distinct', async () => {
+  assert.equal((await makeCore({ script: [{ status: 404 }] }).core.lookupTitleCount('Title')).status, 'no_title_match')
+  const empty = makeCore({ script: [] })
+  assert.equal((await empty.core.lookupTitleCount('  ')).status, 'no_identifier')
+  assert.equal(empty.state.calls.length, 0)
+  for (const body of ['bad json', '{"data":[]}', '{"data":[{"citationCount":-1}]}']) {
+    assert.equal(
+      (await makeCore({ script: [{ status: 200, body }] }).core.lookupTitleCount('Title')).status,
+      'transient_error',
+    )
+  }
+})
+
+test('title lookups share pacing, authentication fallback and cancellation', async () => {
+  const { core, state } = makeCore({
+    script: [forbidden(), forbidden(), { status: 200, body: '{"data":[{"citationCount":3}]}' }],
+    keyed: 'BADKEY',
+  })
+  assert.equal((await core.lookupTitleCount('Title')).count, 3)
+  assert.deepEqual(
+    state.calls.map((x) => x.keyed),
+    [true, true, false],
+  )
+  assert.ok(state.clock >= 2000)
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(makeCore({ script: [], shutdownSignal: controller.signal }).core.lookupTitleCount('Title'), {
+    name: 'AbortError',
+  })
+})

@@ -52,6 +52,7 @@ export type FluentMessageId =
   | 'pref-fetch-on-add-enabled'
   | 'pref-help'
   | 'pref-no-colors'
+  | 'pref-title-lookup'
   | 'pref-use-colors'
   | 'pref-validate-button'
   | 'prefs-table-detail'

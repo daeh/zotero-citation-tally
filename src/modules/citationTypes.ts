@@ -1,5 +1,6 @@
 /** Types shared by the plugin and Node tests. Keep this module free of runtime Zotero dependencies. */
-export type LookupStatus = 'success' | 'not_found' | 'no_identifier' | 'rate_limited' | 'transient_error' | 'api_error'
+export type LookupStatus =
+  'success' | 'no_title_match' | 'not_found' | 'no_identifier' | 'rate_limited' | 'transient_error' | 'api_error'
 
 /** Outcome of validating an API key. Lives here so `preferenceMessages` can use it too. */
 export type ValidationStatus = 'valid' | 'invalid' | 'indeterminate' | 'empty' | 'client_error' | 'aborted'

@@ -62,3 +62,6 @@ pref-apikey-unavailable = Semantic Scholar is unavailable here
 pref-apikey-cleaned = Removed invisible characters from the pasted key ({ $characters }).
 
 pref-help = { $name } [Build { $version } { $time }]
+
+pref-title-lookup =
+    .label = Attempt Semantic Scholar lookup by title for items without identifiers

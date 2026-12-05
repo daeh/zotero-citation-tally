@@ -62,3 +62,6 @@ pref-apikey-unavailable = Semantic Scholar 在此处不可用
 pref-apikey-cleaned = 已从粘贴的密钥中移除不可见字符（{ $characters }）。
 
 pref-help = { $name } [构建 { $version } { $time }]
+
+pref-title-lookup =
+    .label = 尝试通过标题在 Semantic Scholar 中查找没有标识符的条目

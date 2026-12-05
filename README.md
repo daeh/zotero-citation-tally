@@ -113,7 +113,7 @@ Citation Tally tallies bibliographic items as you add them. It does not automati
 
 <summary>Common Issues</summary>
 
-- **No citation data found**: Citation Tally looks items up by DOI or arXiv ID only, not by title, ISBN, PMID, or a database's own record ID. Journal articles and conference papers usually carry a DOI; web pages, theses, and datasets often carry neither identifier.
+- **No citation data found**: Citation Tally looks items up by DOI or arXiv ID. An optional Semantic Scholar title fallback supports items without either identifier. ISBN, PMID, and database record IDs are not supported. Journal articles and conference papers usually carry a DOI; web pages, theses, and datasets often carry neither identifier.
 - **Updates are slow**: Each database paces its own requests and the plugin backs off further when a server throttles it, so a large update can take a while. See [Rate Limiting](#rate-limiting) and [Retries](#retries).
 - **Semantic Scholar has been turned off**: If Zotero's plugin runtime doesn't provide the web APIs the Semantic Scholar client needs, Citation Tally disables that database, shows a notice, and carries on with the other databases you have configured.
 - **Network issues**: Ensure Zotero has internet access and your firewall isn't blocking requests to academic databases.
@@ -128,7 +128,7 @@ Citation Tally tallies bibliographic items as you add them. It does not automati
 
 #### Retries
 
-Startup updates and `Tools → Retally outdated item citations` both scan My Library, and both back off when a database comes up empty: 7 days after the first failure, then 30, then 90, then 180 days for every attempt after that. API errors hit during a scan follow the same schedule.
+Startup updates and `Tools → Retally outdated item citations` both scan My Library, and both back off when a database comes up empty: 7 days after the first failure, then 30, then 90, then 180 days for every attempt after that. Temporary API failures do not create item retry penalties.
 
 #### Rate Limiting
 

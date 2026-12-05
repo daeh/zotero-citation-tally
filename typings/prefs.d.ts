@@ -16,6 +16,8 @@ declare namespace _ZoteroTypes {
       "ignoredItems": string;
       "rateLimits": string;
       "semanticScholarApiKey": string;
+      "semanticScholarTitleLookup": boolean;
+      "semanticScholarTitleHistory": string;
       "debugLogging": boolean;
     };
   }

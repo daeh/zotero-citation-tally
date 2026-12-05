@@ -253,6 +253,10 @@ class SemanticScholarClient {
     return this.core.lookupSemanticScholarCount(identifiers, callerSignal)
   }
 
+  lookupTitleCount(title: string, callerSignal?: AbortSignal): Promise<LookupResult> {
+    return this.core.lookupTitleCount(title, callerSignal)
+  }
+
   /**
    * Store and validate a key. An explicit check always reaches the network and is
    * never short-circuited by a pause, so a key paused by an earlier failure can be
