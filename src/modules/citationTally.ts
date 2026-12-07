@@ -736,7 +736,7 @@ class Core {
     // Join and set
     const newExtra = filteredExtras.join('\n')
     item.setField('extra', newExtra)
-    await item.saveTx()
+    await item.saveTx({ skipDateModifiedUpdate: true })
     debugLog('Citation debug - New Extra field:', newExtra)
   }
 
@@ -1268,7 +1268,7 @@ async function lookupItemTitle(item: Zotero.Item, automatic: boolean): Promise<L
     const { kept } = stripCitationLines(extra.split('\n'), [getOperationName('semanticscholar')])
     if (kept.join('\n') !== extra) {
       item.setField('extra', kept.join('\n'))
-      await item.saveTx()
+      await item.saveTx({ skipDateModifiedUpdate: true })
     }
     history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
     history[id] = { title, matched: false }
