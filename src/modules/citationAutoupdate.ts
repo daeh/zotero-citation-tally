@@ -1,4 +1,4 @@
-import { getErrorMessage, isErrorNamed } from '../utils/errors'
+import { isErrorNamed } from '../utils/errors'
 import { escapeRegExp } from '../utils/extraField'
 import { parseIgnoreStore, shouldRetryIgnoredItem } from '../utils/ignoreStore'
 import { getString } from '../utils/locale'
@@ -8,6 +8,9 @@ import { parseCitationStampDate, parseDateAddedInstant } from '../utils/temporal
 
 import { Helpers, updateItem } from './citationTally'
 import { effectiveDatabases } from './citationTypes'
+import { notifySemanticScholarUnavailable } from './degradedNotice'
+import { loadItems, work } from './items'
+import { Feedback } from './progress'
 import { isSemanticScholarAvailable } from './semanticScholarClient'
 
 // Preference values outside the menu options fall back to six months.
@@ -39,44 +42,11 @@ function isItemIgnoredForAutoupdate(itemId: number): boolean {
     return true
   }
 
-  // Check if item is ignored across all databases
-
-  // One shared parser for every reader of this pref, so the schema migration in
-  // `parseIgnoreStore` cannot be bypassed by a hand-rolled parse.
-  const store = parseIgnoreStore(getPref('ignoredItems'))
-  const data = store.entries
-
-  const itemKey = itemId.toString()
-
-  // Count how many databases are available vs configured
-  let checkableDatabases = 0
-  let blockedDatabases = 0
-
-  for (const database of databases) {
-    if (data[database]?.[itemKey]) {
-      const itemData = data[database][itemKey]
-      const shouldRetry = shouldRetryIgnoredItem(itemData, Temporal.Now.instant())
-      // Check retry eligibility for this database
-
-      if (shouldRetry) {
-        checkableDatabases++
-        // Item eligible for retry
-      } else {
-        blockedDatabases++
-        // Item blocked for this database
-      }
-    } else {
-      // If no ignore data for this database, it can be checked
-      checkableDatabases++
-      // No ignore data - can check this database
-    }
-  }
-
-  // Skip item only if ALL databases are blocked (no checkable databases remaining)
-  const shouldSkip = checkableDatabases === 0
-  // Final ignore decision made
-
-  return shouldSkip
+  const entries = parseIgnoreStore(getPref('ignoredItems')).entries
+  return databases.every((db) => {
+    const record = entries[db]?.[itemId]
+    return record && !shouldRetryIgnoredItem(record, Temporal.Now.instant())
+  })
 }
 
 // Operation display names (lazy-loaded to avoid startup issues)
@@ -93,41 +63,9 @@ function getOperationName(key: string): string {
 /** What kicked off a library scan. Startup runs are gated on the preference; manual runs are not. */
 type UpdateTrigger = 'startup' | 'manual'
 
-// Automatic update state
-let autoUpdateInProgress = false
-let autoUpdateStarting = false
-let autoUpdateQueue: Zotero.Item[] = []
-let autoUpdateIndex = 0
-let autoUpdateSuccessCount = 0
-let autoUpdateTrigger: UpdateTrigger = 'startup'
-let autoUpdateProgressWindow: any = null
-let autoUpdateRetryCount = 0
-let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null
+let scanning = false
 const MAX_RETRIES = 3
-const RETRY_DELAY = 5000 // 5 seconds
-
-/** Schedule one queue step and retain its timer so shutdown can cancel it. */
-function scheduleNext(silent: boolean, delay: number): void {
-  if (!addon.data.alive) {
-    finishAutomaticUpdate(undefined, silent)
-    return
-  }
-  autoUpdateTimer = setTimeout(() => {
-    autoUpdateTimer = null
-    void processAutoUpdateQueue(silent)
-  }, delay)
-}
-
-/** Cancel the queued step and settle the current run. */
-function cancelAutomaticUpdate(): void {
-  if (autoUpdateTimer !== null) {
-    clearTimeout(autoUpdateTimer)
-    autoUpdateTimer = null
-  }
-  if (autoUpdateInProgress) {
-    finishAutomaticUpdate(undefined, true)
-  }
-}
+const RETRY_DELAY = 5000
 
 /**
  * Check if citation data is outdated based on user preferences
@@ -276,7 +214,7 @@ function isCitationDataOutdated(item: Zotero.Item): [boolean, string] {
  * Get items that need citation updates from local library only
  * @returns Array of items that need updates, sorted by date added (newest first)
  */
-async function getItemsNeedingUpdate(): Promise<Zotero.Item[]> {
+async function getItemsNeedingUpdate() {
   // `libraryID` is read-only on the instance; the constructor is the supported
   // way to set it (`Zotero.Search` passes `name` and `libraryID` through
   // `assignProps`). The previous `s.libraryID = ...` needed a `@ts-ignore`
@@ -288,12 +226,19 @@ async function getItemsNeedingUpdate(): Promise<Zotero.Item[]> {
   s.addCondition('itemType', 'isNot', 'note')
 
   const itemIds = await s.search()
-  const allItems = await Zotero.Items.getAsync(itemIds)
+  const { items: allItems, incomplete } = await loadItems(itemIds)
+  if (!addon.data.alive) return { items: [], incomplete }
 
   debugLog(`Auto update debug: Found ${allItems.length} total library items`)
 
   const itemsNeedingUpdate: Zotero.Item[] = []
-  const debugReasons: { id: number; title: string; identifier: any; extra: string; reason: string }[] = []
+  const debugReasons: {
+    id: number
+    title: string
+    identifier: ReturnType<typeof Helpers.getItemIdentifier>
+    extra: string
+    reason: string
+  }[] = []
   let regularItemCount = 0
   let itemsWithIdentifierCount = 0
   let ignoredItemCount = 0
@@ -352,274 +297,92 @@ async function getItemsNeedingUpdate(): Promise<Zotero.Item[]> {
   // Sort by date added (newest first)
   itemsNeedingUpdate.sort(compareByDateAddedDesc)
 
-  return Helpers.orderTitleItems(itemsNeedingUpdate, Helpers.getDatabasePrefArray())
+  return { items: Helpers.orderTitleItems(itemsNeedingUpdate, Helpers.getDatabasePrefArray()), incomplete }
 }
 
-function checkIfRunnable(): boolean {
-  const window = Zotero.getMainWindow()
-
-  if (!window) {
-    ztoolkit.log('Auto update: No Zotero window available, stopping')
-    return false
-  }
-
-  if (!window?.navigator?.onLine) {
-    ztoolkit.log('Auto update: No network connection, stopping')
-    return false
-  }
-
-  return true
+function offline() {
+  return Services.io.offline || !Services.io.connectivity
 }
 
-/**
- * Scan My Library and update outdated citations. Startup runs are gated on the
- * `autoUpdate` preference; the Tools menu passes `manual` and always runs.
- *
- * Queue state is committed only after every early return, and a start-phase flag
- * covers the awaited library scan, so two invocations cannot both install a queue
- * and a failed start cannot leave `autoUpdateInProgress` latched.
- */
-async function startAutomaticUpdate(silent: boolean = false, trigger: UpdateTrigger = 'startup') {
-  if (trigger === 'startup' && (getPref('autoUpdate') || 'never') !== 'startup') {
+function stillDue(item: Zotero.Item) {
+  return (!Helpers.getItemIdentifier(item) || !isItemIgnoredForAutoupdate(item.id)) && isCitationDataOutdated(item)[0]
+}
+
+/** Startup and Tools share a reservation from discovery through the last save. */
+export function startAutomaticUpdate(
+  trigger: UpdateTrigger = 'startup',
+  owner: Window | null = Zotero.getMainWindow(),
+) {
+  if (!addon.data.alive || (trigger === 'startup' && getPref('autoUpdate') !== 'startup')) return
+  if (scanning) {
+    if (trigger === 'manual') new Feedback(owner).message(getString('progress-retally-running'))
     return
   }
+  scanning = true
+  if (trigger === 'manual') notifySemanticScholarUnavailable(owner)
+  return runScan(trigger, new Feedback(owner))
+}
 
-  if (autoUpdateStarting || autoUpdateInProgress) {
-    return
-  }
-
-  autoUpdateStarting = true
+async function runScan(trigger: UpdateTrigger, ui: Feedback) {
+  let completed = false
   try {
-    const itemsToUpdate = await getItemsNeedingUpdate()
-
-    // The library scan can straddle a disable, so schedule nothing after it.
+    const { items, incomplete } = await getItemsNeedingUpdate()
     if (!addon.data.alive) return
-
-    if (itemsToUpdate.length === 0) {
-      ztoolkit.log('Auto update: No items need updating')
+    const manual = trigger === 'manual'
+    if (!items.length && !incomplete) return
+    if (offline()) {
+      if (manual) {
+        ui.message(getString('progress-retally-offline'), 'fail')
+        completed = true
+      }
       return
     }
-
-    ztoolkit.log(`Auto update: Found ${itemsToUpdate.length} items needing updates`)
-
-    // Item queue details available in detailed debug reasons output above
-
-    if (!checkIfRunnable()) {
-      ztoolkit.log('Auto update: Not runnable, stopping')
+    if (!items.length) {
+      ui.incomplete(0)
+      completed = true
       return
     }
-
-    autoUpdateInProgress = true
-    autoUpdateTrigger = trigger
-    autoUpdateQueue = itemsToUpdate
-    autoUpdateIndex = 0
-    autoUpdateSuccessCount = 0
-    autoUpdateRetryCount = 0
-
-    // Start processing with a delay to allow Zotero to fully initialize
-    autoUpdateTimer = setTimeout(() => {
-      autoUpdateTimer = null
-      if (!addon.data.alive) {
-        finishAutomaticUpdate(undefined, silent)
-        return
+    await work.sleep(3000)
+    work.check()
+    const total = items.length
+    const addonName = addon.data.config.addonName
+    ui.open(
+      getString('auto-update-updating-outdated', { args: { count: total } }),
+      manual ? addonName : getString('auto-update-title', { args: { addonName } }),
+    )
+    let updated = 0
+    let retries = 0
+    for (const [index, item] of items.entries()) {
+      work.check()
+      const percent = Math.round((index / total) * 100)
+      while (offline()) {
+        if (++retries >= MAX_RETRIES) {
+          ui.message(getString('progress-offline'), 'fail')
+          completed = true
+          return
+        }
+        ui.update(getString('auto-update-connection-retry', { args: { current: retries, max: MAX_RETRIES } }), percent)
+        await work.sleep(RETRY_DELAY)
+        work.check()
       }
-      if (!silent) {
-        // Show progress window
-        autoUpdateProgressWindow = new ztoolkit.ProgressWindow(
-          trigger === 'manual'
-            ? addon.data.config.addonName
-            : getString('auto-update-title', { args: { addonName: addon.data.config.addonName } }),
-          {
-            closeOnClick: true,
-            closeTime: -1,
-          },
-        )
-
-        autoUpdateProgressWindow
-          .createLine({
-            text: getString('auto-update-updating-outdated', { args: { count: itemsToUpdate.length } }),
-            type: 'default',
-            progress: 0,
-          })
-          .show()
-      }
-
-      void processAutoUpdateQueue(silent)
-    }, 3000)
+      ui.update(getString('auto-update-updating-item', { args: { current: index + 1, total } }), percent)
+      if (await updateItem(item, undefined, true, stillDue)) updated++
+      await work.sleep(100)
+    }
+    work.check()
+    if (incomplete) ui.incomplete(updated)
+    else
+      ui.message(
+        manual
+          ? getString('progress-items-updated', { args: { count: updated } })
+          : getString('auto-update-completed', { args: { updated, total } }),
+        'success',
+      )
+    completed = true
   } catch (error) {
-    ztoolkit.log('Auto update: Error getting items to update:', error)
+    if (!isErrorNamed(error, 'AbortError')) Zotero.debug('Citation Tally: scan failed: ' + String(error))
   } finally {
-    autoUpdateStarting = false
+    scanning = false
+    if (!completed) ui.close()
   }
 }
-
-/**
- * Process the automatic update queue with robust error handling
- */
-async function processAutoUpdateQueue(silent: boolean = false) {
-  if (!addon.data.alive) {
-    finishAutomaticUpdate(undefined, silent)
-    return
-  }
-
-  const window = Zotero.getMainWindow()
-
-  if (!window) {
-    ztoolkit.log('Auto update: No Zotero window available, stopping')
-    finishAutomaticUpdate(undefined, silent)
-    return
-  }
-
-  if (!autoUpdateInProgress || autoUpdateIndex >= autoUpdateQueue.length) {
-    finishAutomaticUpdate(undefined, silent)
-    return
-  }
-
-  const item = autoUpdateQueue[autoUpdateIndex]
-  const progress = Math.round((autoUpdateIndex / autoUpdateQueue.length) * 100)
-  const title = item?.getField('title') || 'No title'
-
-  // Includes the item title, and fires once per item.
-  debugLog(`[${autoUpdateIndex + 1}/${autoUpdateQueue.length}] Processing: ${title} (${progress}%)`)
-
-  if (autoUpdateQueue.length === 0) {
-    ztoolkit.log('Auto update: No items in queue, stopping')
-    finishAutomaticUpdate(undefined, silent)
-    return
-  }
-
-  if (!window?.navigator?.onLine) {
-    ztoolkit.log('Auto update: No network connection, stopping')
-    finishAutomaticUpdate(undefined, silent)
-    return
-  }
-
-  if (!silent && autoUpdateProgressWindow) {
-    autoUpdateProgressWindow?.changeLine({
-      text: getString('auto-update-updating-item', {
-        args: { current: autoUpdateIndex + 1, total: autoUpdateQueue.length },
-      }),
-      progress: progress,
-    })
-  }
-
-  try {
-    // Check network connectivity
-    if (!window?.navigator?.onLine) {
-      ztoolkit.log('Auto update: No network connection, retrying...')
-      scheduleRetry(silent)
-      return
-    }
-
-    const updated = await updateItem(item, undefined, true)
-
-    // A shutdown during the item's fetches must not advance or reschedule the queue.
-    if (!addon.data.alive) {
-      finishAutomaticUpdate(undefined, silent)
-      return
-    }
-
-    autoUpdateIndex++
-    if (updated) autoUpdateSuccessCount++
-
-    // Database clients apply their own request pacing.
-    scheduleNext(silent, 100)
-  } catch (error) {
-    // Cancellation ends the queue without scheduling another item.
-    if (isErrorNamed(error, 'AbortError')) {
-      finishAutomaticUpdate(undefined, silent)
-      return
-    }
-    ztoolkit.log('Auto update error:', error)
-
-    // Check if it's a rate limit error
-    const errorMessage = getErrorMessage(error)
-    if (errorMessage.includes('429') || errorMessage.includes('rate limit')) {
-      ztoolkit.log('Auto update: Rate limited, retrying...')
-      scheduleNext(silent, RETRY_DELAY)
-      return
-    }
-
-    // For other errors, try to continue with next item
-    autoUpdateIndex++
-    scheduleNext(silent, 100)
-  }
-}
-
-/**
- * Schedule a retry for auto update processing
- */
-function scheduleRetry(silent: boolean = false) {
-  autoUpdateRetryCount++
-
-  if (autoUpdateRetryCount >= MAX_RETRIES) {
-    ztoolkit.log('Auto update: Max retries reached, stopping')
-    finishAutomaticUpdate('Max retries reached. Please check your connection.', silent)
-    return
-  }
-
-  ztoolkit.log(`Auto update: Retry ${autoUpdateRetryCount}/${MAX_RETRIES}`)
-
-  if (!silent && autoUpdateProgressWindow) {
-    autoUpdateProgressWindow?.changeLine({
-      text: getString('auto-update-connection-retry', { args: { current: autoUpdateRetryCount, max: MAX_RETRIES } }),
-      type: 'default',
-    })
-  }
-
-  scheduleNext(silent, RETRY_DELAY)
-}
-
-/**
- * Finish the automatic update process
- */
-function finishAutomaticUpdate(errorMessage?: string, silent: boolean = false) {
-  autoUpdateInProgress = false
-
-  if (autoUpdateProgressWindow) {
-    autoUpdateProgressWindow.close()
-    autoUpdateProgressWindow = null
-  }
-
-  const updatedCount = autoUpdateSuccessCount
-  const totalCount = autoUpdateQueue.length
-  const manual = autoUpdateTrigger === 'manual'
-
-  // Show completion message
-  if (!silent) {
-    const completionWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName)
-
-    if (errorMessage) {
-      completionWindow.createLine({
-        // `auto-update-stopped` is startup wording; a manual run reports the error plainly.
-        text: manual ? errorMessage : getString('auto-update-stopped', { args: { error: errorMessage } }),
-        type: 'fail',
-        progress: 100,
-      })
-    } else {
-      completionWindow.createLine({
-        text: manual
-          ? getString('progress-items-updated', { args: { count: updatedCount } })
-          : getString('auto-update-completed', { args: { updated: updatedCount, total: totalCount } }),
-        type: 'success',
-        progress: 100,
-      })
-    }
-    completionWindow.show()
-    completionWindow.startCloseTimer(5000)
-  }
-
-  // Reset state
-  if (autoUpdateTimer !== null) {
-    clearTimeout(autoUpdateTimer)
-    autoUpdateTimer = null
-  }
-  autoUpdateQueue = []
-  autoUpdateIndex = 0
-  autoUpdateSuccessCount = 0
-  autoUpdateRetryCount = 0
-
-  ztoolkit.log(`Auto update completed: ${updatedCount}/${totalCount} items updated`)
-}
-
-export { cancelAutomaticUpdate, startAutomaticUpdate }

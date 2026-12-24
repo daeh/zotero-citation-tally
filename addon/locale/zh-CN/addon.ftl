@@ -1,6 +1,3 @@
-startup-begin = 引用计数正在加载
-startup-finish = 引用计数已就绪
-startup-progress = [{ $percent }%] { $message }
 menuitem-update-citation-tallies =
     .label = 更新引用计数
 menuitem-retally-outdated-citations =
@@ -10,9 +7,14 @@ prefs-table-title = 标题
 prefs-table-detail = 详情
 
 # Progress window messages
+progress-queued = 引用更新已加入队列
+progress-retally-offline = Zotero 处于离线状态。请检查网络连接，然后再次尝试重新统计。
+progress-retally-running = 正在重新统计引用
+progress-offline = 已达到最大重试次数。请检查网络连接。
 progress-getting-citation-tallies = 正在获取引用计数
 progress-no-valid-items = 未选择有效的项目来更新引用计数。
 progress-items-updated = 已为 { $count } 个项目更新了引用计数。
+progress-incomplete = 部分项目无法加载。已更新 { $count } 个项目。
 progress-item-counter = 项目 { $current } / { $total }
 
 # Auto-update messages

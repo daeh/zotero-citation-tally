@@ -1,6 +1,6 @@
 import { version } from '../../package.json'
 import { fetchWithDeadline } from '../utils/abort'
-import { isErrorNamed } from '../utils/errors'
+import { describeUpdateError, isErrorNamed } from '../utils/errors'
 import {
   CITATION_KEY_PATTERN,
   escapeRegExp,
@@ -31,6 +31,8 @@ import { deferTitleItems, parseTitleHistory, serializeTitleHistory, titleRetryDu
 import { effectiveDatabases, semanticScholarUnavailableResult } from './citationTypes'
 import { notifySemanticScholarUnavailable } from './degradedNotice'
 import { getIgnorePolicy } from './ignorePolicy'
+import { chunks, eligible, itemIDs, loadItems, work } from './items'
+import { Feedback } from './progress'
 import { getSemanticScholarClient, isSemanticScholarAvailable } from './semanticScholarClient'
 
 import type { IgnoreEntries, IgnoreRecord } from '../utils/ignoreStore'
@@ -76,49 +78,28 @@ const MIN_BACKOFF_AFTER_429_MS: Record<string, number> = {
   inspire: 5000,
 }
 
-/**
- * Aborted when the plugin shuts down, so an in-flight lookup does not outlive
- * it. Only constructed when the runtime actually has working abort primitives:
- * in degraded mode `AbortController` is a throwing tripwire stub, and Crossref
- * and INSPIRE must keep working there.
- */
-let shutdownController: AbortController | null = null
-
-function requestCanAbort(): boolean {
-  // The bridge verifies AbortController and DOMException together and reports
-  // the result as `semanticScholarAvailable`; that flag is really "the abort
-  // primitives are real", which is what matters here too.
-  return isSemanticScholarAvailable()
-}
-
-function requestShutdownSignal(): AbortSignal | undefined {
-  if (!requestCanAbort()) return undefined
-  shutdownController ??= new AbortController()
-  return shutdownController.signal
-}
-
-/**
- * Cancel every in-flight provider request.
- *
- * Safe in degraded mode: the controller is only ever constructed when the
- * runtime has real abort primitives, so if it is null there is nothing to
- * cancel *and* `DOMException` must not be constructed -- it is a throwing
- * tripwire stub there. The early return makes that explicit rather than leaving
- * it to optional-chaining argument-evaluation order.
- */
-export function abortInFlightLookups(): void {
-  const controller = shutdownController
-  if (controller === null) return
-  shutdownController = null
-  controller.abort(new DOMException('Plugin shutting down', 'AbortError'))
-}
-
-function lookupFetch(url: string, init?: RequestInit): Promise<Response> {
-  return fetchWithDeadline(url, init, {
-    timeoutMs: REQUEST_TIMEOUT_MS,
-    shutdownSignal: requestShutdownSignal(),
-    canAbort: requestCanAbort(),
-  })
+async function lookupFetch(url: string, init?: RequestInit) {
+  work.check()
+  const result = await fetchWithDeadline(
+    url,
+    init,
+    {
+      timeoutMs: REQUEST_TIMEOUT_MS,
+      fetchImpl: addon.api.testing?.fetch,
+      scope: work,
+      canAbort: isSemanticScholarAvailable(),
+    },
+    async (response) => {
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined)
+        return { ok: false as const, status: response.status }
+      }
+      const body: unknown = await response.json()
+      return { ok: true as const, status: response.status, body }
+    },
+  )
+  work.check()
+  return result
 }
 
 /** Process-wide item-notifier registration. */
@@ -183,6 +164,7 @@ class RateLimitManager {
   }
 
   static async waitForRateLimit(database: string): Promise<void> {
+    work.check()
     const delay = this.getDelay(database)
     // A separate sentinel avoids delaying the first request when the monotonic clock is near zero.
     const monotonicNow = () => (performance ? performance.now() : Temporal.Now.instant().epochMilliseconds)
@@ -195,7 +177,7 @@ class RateLimitManager {
 
     if (waitMs > 0) {
       debugLog(`Rate limiting ${database}: waiting ${waitMs}ms (${this.multipliers[database] || 1}x multiplier)`)
-      await new Promise((resolve) => setTimeout(resolve, waitMs))
+      await work.sleep(waitMs)
     }
   }
 }
@@ -334,78 +316,75 @@ class IgnoredItemsManager {
     }
   }
 
-  static cleanupNonExistentItems(): void {
-    const history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
-    for (const id of Object.keys(history)) {
-      const item = Zotero.Items.get(Number(id))
-      if (!item || item.deleted) delete history[id]
-    }
-    setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
-    const data = this.loadPersistentData()
-    let modified = false
-
-    for (const database of Object.keys(data)) {
-      for (const itemKey of Object.keys(data[database])) {
-        const itemId = parseInt(itemKey)
-        try {
-          const item = Zotero.Items.get(itemId)
-          if (!item || item.deleted) {
-            delete data[database][itemKey]
-            modified = true
-          }
-        } catch (e) {
-          // Item doesn't exist, remove it
-          delete data[database][itemKey]
-          modified = true
+  static async cleanupNonExistentItems() {
+    const ids = itemIDs([
+      ...Object.keys(parseTitleHistory(getPref('semanticScholarTitleHistory'))),
+      ...Object.values(this.loadPersistentData()).flatMap((entries) => Object.keys(entries)),
+    ])
+    const candidates = new Map<number, Zotero.Item | undefined>()
+    for (const group of chunks(ids)) {
+      if (!addon.data.alive) return
+      try {
+        const known = group.filter((id) => {
+          if (Zotero.Items.exists(id)) return true
+          candidates.set(id, undefined)
+          return false
+        })
+        if (!known.length) continue
+        for (const item of await Zotero.Items.getAsync(known)) {
+          if (item.deleted) candidates.set(item.id, item)
         }
-      }
-
-      // Clean up empty database objects
-      if (Object.keys(data[database]).length === 0) {
-        delete data[database]
-        modified = true
+      } catch (error) {
+        Zotero.debug('Citation Tally: retained uncertain history: ' + String(error))
       }
     }
+    if (!addon.data.alive || !candidates.size) return
 
-    if (modified) {
-      this.savePersistentData(data)
-      debugLog('Citation debug - Cleaned up ignored items for non-existent library items')
+    // No awaits between reading the live stores and committing the deletions.
+    const history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
+    const data = this.loadPersistentData()
+    let changedTitles = false
+    let changedIgnore = false
+    for (const [id, item] of candidates) {
+      if (Zotero.Items.exists(id) && !item?.deleted) continue
+      if (history[id]) {
+        delete history[id]
+        changedTitles = true
+      }
+      for (const [db, entries] of Object.entries(data)) {
+        if (!entries[id]) continue
+        delete entries[id]
+        if (!Object.keys(entries).length) delete data[db]
+        changedIgnore = true
+      }
     }
+    if (changedTitles) setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
+    if (changedIgnore && addon.data.alive) this.savePersistentData(data)
   }
 }
 
-// Schedule monthly cleanup
-let cleanupTimer: NodeJS.Timeout | null = null
-let cleanupStartupTimer: NodeJS.Timeout | null = null
+const DAY_MS = 86_400_000
+let cleanupTimer: ReturnType<typeof setTimeout> | undefined
 
-function scheduleMonthlyCleanup() {
+function scheduleMonthlyCleanup(deadline = Date.now() + 5000) {
   cancelMonthlyCleanup()
-
-  // Run cleanup every 30 days (30 * 24 * 60 * 60 * 1000 ms)
-  cleanupTimer = setInterval(
+  if (!addon.data.alive) return
+  // A 30-day interval overflows Gecko's signed 32-bit timer delay.
+  cleanupTimer = setTimeout(
     () => {
+      if (!addon.data.alive) return
+      if (Date.now() < deadline) return scheduleMonthlyCleanup(deadline)
       void IgnoredItemsManager.cleanupNonExistentItems()
+        .catch((error) => Zotero.debug(String(error)))
+        .finally(() => scheduleMonthlyCleanup(Date.now() + 30 * DAY_MS))
     },
-    30 * 24 * 60 * 60 * 1000,
+    Math.max(0, Math.min(deadline - Date.now(), DAY_MS)),
   )
-
-  // Also run cleanup on startup
-  cleanupStartupTimer = setTimeout(() => {
-    cleanupStartupTimer = null
-    void IgnoredItemsManager.cleanupNonExistentItems()
-  }, 5000) // Delay 5 seconds after startup
 }
 
-/** Without this, the timers survive a disable and go on mutating the ignore cache. */
 function cancelMonthlyCleanup() {
-  if (cleanupTimer) {
-    clearInterval(cleanupTimer)
-    cleanupTimer = null
-  }
-  if (cleanupStartupTimer) {
-    clearTimeout(cleanupStartupTimer)
-    cleanupStartupTimer = null
-  }
+  clearTimeout(cleanupTimer)
+  cleanupTimer = undefined
 }
 
 // Operation display names (lazy-loaded to avoid startup issues)
@@ -434,60 +413,6 @@ const databaseColorsLight: Record<string, string> = {
 }
 
 /**
- * Detect if Zotero is using a light color scheme
- * @returns true if light mode, false if dark mode
- */
-function isLightMode(): boolean {
-  try {
-    // Try Zotero's theme preference first (Zotero 7+)
-    const zoteroTheme = Zotero.Prefs.get('theme', true) as string | undefined
-
-    if (zoteroTheme === 'light') {
-      return true
-    }
-    if (zoteroTheme === 'dark') {
-      return false
-    }
-
-    // If theme is 'system' or undefined, check system preference
-    const win = Zotero.getMainWindow()
-    if (win) {
-      const mediaQuery = win.matchMedia?.('(prefers-color-scheme: dark)')
-      if (mediaQuery) {
-        return !mediaQuery.matches
-      }
-
-      // Fallback: check document background color
-      const docEl = win.document?.documentElement
-      if (docEl) {
-        const bgColor = win.getComputedStyle?.(docEl)?.backgroundColor
-        if (bgColor) {
-          // Parse RGB and check if it's dark (low luminance)
-          const rgb = bgColor.match(/\d+/g)
-          if (rgb && rgb.length >= 3) {
-            const luminance = (0.299 * parseInt(rgb[0]) + 0.587 * parseInt(rgb[1]) + 0.114 * parseInt(rgb[2])) / 255
-            return luminance > 0.5 // Light if luminance > 0.5
-          }
-        }
-      }
-    }
-  } catch (e) {
-    ztoolkit.log(`Theme detection error: ${String(e)}`)
-  }
-
-  // Default to dark mode colors if detection fails
-  return false
-}
-
-/**
- * Get the appropriate database colors based on current theme
- * @returns Database color mapping for current theme
- */
-function getDatabaseColors(): Record<string, string> {
-  return isLightMode() ? databaseColorsLight : databaseColorsDark
-}
-
-/**
  * Refresh the items tree to update column colors
  */
 function refreshItemsTree(): void {
@@ -501,7 +426,6 @@ function refreshItemsTree(): void {
 }
 
 // Process-wide observer ids. Registered once, not once per window.
-let themePrefObserverId: symbol | null = null
 let colorPrefObserverId: symbol | null = null
 
 /**
@@ -522,15 +446,6 @@ const windowThemeListeners = new Map<Window, { mql: MediaQueryList; onChange: ()
  */
 function registerThemeObservers(): void {
   try {
-    themePrefObserverId ??= Zotero.Prefs.registerObserver(
-      'theme',
-      () => {
-        debugLog('Zotero theme preference changed')
-        refreshItemsTree()
-      },
-      true,
-    )
-
     colorPrefObserverId ??= Zotero.Prefs.registerObserver(
       `${addon.data.config.prefsPrefix}.useColors`,
       () => {
@@ -549,10 +464,6 @@ function registerThemeObservers(): void {
 /** Unregister the process-wide preference observers, and every window listener. */
 function unregisterThemeObservers(): void {
   try {
-    if (themePrefObserverId) {
-      Zotero.Prefs.unregisterObserver(themePrefObserverId)
-      themePrefObserverId = null
-    }
     if (colorPrefObserverId) {
       Zotero.Prefs.unregisterObserver(colorPrefObserverId)
       colorPrefObserverId = null
@@ -674,7 +585,7 @@ class Helpers {
     return databaseArray
   }
 
-  static getDatabaseArray(operations: string[] | string | undefined): string[] {
+  static getDatabaseArray(operations?: string[] | string): string[] {
     let configured: string[]
     if (operations === undefined) {
       configured = Helpers.getDatabasePrefArray()
@@ -839,10 +750,11 @@ class DBInterface {
       url: string,
       init?: RequestInit,
     ): Promise<{ ok: true; body: unknown } | { ok: false; status: LookupStatus; message: string }> => {
-      let response: Response
+      let response: Awaited<ReturnType<typeof lookupFetch>>
       try {
         response = await lookupFetch(url, init)
       } catch (err) {
+        work.check()
         debugLog('Citation debug - Crossref request failed:', err)
         return { ok: false, status: classifyThrown(), message: 'Network request failed' }
       }
@@ -859,12 +771,7 @@ class DBInterface {
         return { ok: false, status, message: `HTTP ${response.status}` }
       }
 
-      try {
-        return { ok: true, body: await response.json() }
-      } catch (err) {
-        debugLog('Citation debug - Crossref body parse failed:', err)
-        return { ok: false, status: classifyThrown(), message: 'Malformed response body' }
-      }
+      return response
     }
 
     const primary = await attempt(`https://api.crossref.org/works/${edoi}/transform/application/${style}`, {
@@ -946,10 +853,11 @@ class DBInterface {
       const url = `https://inspirehep.net/api/${type}/${encodeIdentifierPath(lookupId)}`
       debugLog('Citation debug - Fetching from INSPIRE API:', url)
 
-      let response: Response
+      let response: Awaited<ReturnType<typeof lookupFetch>>
       try {
         response = await lookupFetch(url, { headers: REQUEST_HEADERS })
       } catch (err) {
+        work.check()
         debugLog(`Citation debug - INSPIRE request failed for ${identifier.id}:`, err)
         sawTransient = true
         continue
@@ -967,15 +875,7 @@ class DBInterface {
         continue
       }
 
-      let body: unknown
-      try {
-        body = await response.json()
-      } catch (err) {
-        debugLog(`Citation debug - INSPIRE body parse failed for ${identifier.id}:`, err)
-        sawTransient = true
-        continue
-      }
-
+      const body = response.body
       const metadata = (body as { metadata?: Record<string, unknown> } | null)?.metadata
       const count = parseCitationCount(metadata?.citation_count)
       if (count === null) {
@@ -985,9 +885,7 @@ class DBInterface {
         continue
       }
 
-      debugLog(
-        `Citation debug - INSPIRE citation count: ${count} (via ${identifier.type} ${identifier.id} from ${identifier.source})`,
-      )
+      debugLog(`INSPIRE citation count: ${count} (via ${identifier.type} ${identifier.id} from ${identifier.source})`)
       RateLimitManager.handleSuccess('inspire')
       return { count, status: 'success' }
     }
@@ -1021,240 +919,289 @@ class DBInterface {
   }
 }
 
-// Notifier callback to detect newly added items
-const notifierCallback = {
-  notify: function (event: string, type: string, ids: number[] | string[], extraData: any) {
-    if (event === 'add' && type === 'item') {
-      // Check if fetching on add is enabled
-      const fetchOnAdd = getPref('fetchOnAdd')
-      if (fetchOnAdd !== 'true') {
-        ztoolkit.log('Fetch on add disabled, skipping citation fetch for new items')
-        return
-      }
+type Batch = { ids: number[]; source: 'selection' | 'add'; ui?: Feedback }
+const batches: Batch[] = []
+let processing = false
 
-      // Items.get() returns false for an ID that no longer resolves.
-      const items = ids
-        .map((id) => Zotero.Items.get(id as number))
-        .filter((item): item is Zotero.Item => item !== false && !item.isFeedItem && item.isRegularItem())
-      if (items.length > 0) {
-        ztoolkit.log(
-          'New regular items added with IDs:',
-          items.map((item) => item.id),
-        )
-        updateItems(items)
+function cancelManualUpdate() {
+  for (const batch of batches) batch.ui?.close()
+  batches.length = 0
+}
+
+function enqueue(ids: readonly (number | string)[], owner?: Window | null) {
+  if (!addon.data.alive) return
+  const batch: Batch =
+    owner === undefined
+      ? { ids: itemIDs(ids), source: 'add' }
+      : { ids: itemIDs(ids), source: 'selection', ui: new Feedback(owner) }
+  batches.push(batch)
+  if (processing) {
+    batch.ui?.message(getString('progress-queued'), 'default', true)
+    return
+  }
+  void drain()
+}
+
+async function drain() {
+  processing = true
+  try {
+    while (addon.data.alive && batches.length) {
+      const batch = batches.shift()
+      if (!batch) break
+      try {
+        await processBatch(batch)
+      } catch (error) {
+        batch.ui?.close()
+        if (addon.data.alive) Zotero.debug(String(error))
       }
     }
+  } finally {
+    processing = false
+  }
+}
+
+async function processBatch(batch: Batch) {
+  const ui = (batch.ui ??= new Feedback(Zotero.getMainWindow()))
+  ui.dismiss()
+  const { items, incomplete } = await loadItems(batch.ids)
+  if (!addon.data.alive) return ui.close()
+  if (items.length === 0) {
+    if (incomplete) ui.incomplete(0)
+    else if (batch.source === 'selection') ui.message(getString('progress-no-valid-items'), 'fail')
+    else ui.close()
+    return
+  }
+  const databases = Helpers.getDatabaseArray()
+  if (!databases.length) return incomplete ? ui.incomplete(0) : ui.close()
+  const ordered = Helpers.orderTitleItems(items, databases)
+  ui.open(getString('progress-getting-citation-tallies'))
+  let count = 0
+  for (const [index, item] of ordered.entries()) {
+    work.check()
+    const args = { current: index + 1, total: ordered.length }
+    ui.update(getString('progress-item-counter', { args }), Math.round((index / ordered.length) * 100))
+    if (await updateItem(item, databases)) count++
+  }
+  if (!addon.data.alive) return ui.close()
+  if (incomplete) ui.incomplete(count)
+  else ui.message(getString('progress-items-updated', { args: { count } }), 'success')
+}
+
+const COLUMN_RETRY_MS = 30_000
+type ColumnRead = { phase: 'initial' | 'retry'; retryAt?: number }
+const pending = new Map<number, ColumnRead>()
+const attempted = new WeakMap<Zotero.Item, ColumnRead>()
+const deferred = new Map<number, ColumnRead>()
+let retryTimer: ReturnType<typeof setTimeout> | undefined
+let loading = false
+let needsSort = false
+
+/** Coalesce even when the tree requests the same row repeatedly while sorting. */
+function requestColumnData(item: Zotero.Item) {
+  const previous = attempted.get(item)
+  if (previous && (previous.retryAt === undefined || performance.now() < previous.retryAt)) return
+  const active = pending.get(item.id) ?? deferred.get(item.id)
+  const read: ColumnRead = active ?? { phase: 'initial' }
+  attempted.set(item, read)
+  if (!active) queueColumnRead(item.id, read)
+}
+
+function queueColumnRead(id: number, read: ColumnRead) {
+  pending.set(id, read)
+  if (loading) return
+  loading = true
+  queueMicrotask(() => {
+    void loadColumnData().catch((error) => Zotero.debug(String(error)))
+  })
+}
+
+/** Zotero caches the placeholder. Retry failed groups once without waiting for another render. */
+function retryColumnReads() {
+  retryTimer = undefined
+  if (addon.data.alive) {
+    for (const [id, read] of deferred) queueColumnRead(id, read)
+  }
+  deferred.clear()
+}
+
+async function loadColumnData() {
+  let changed = false
+  try {
+    while (pending.size && addon.data.alive) {
+      const ids = [...pending.keys()]
+      const { items, failedIDs } = await loadItems(ids, false)
+      if (!addon.data.alive) break
+      for (const id of failedIDs) {
+        const read = pending.get(id)
+        if (!read) continue
+        if (read.phase === 'initial') {
+          read.phase = 'retry'
+          deferred.set(id, read)
+        } else {
+          // After a prolonged outage only a later render may restart the read.
+          read.retryAt = performance.now() + COLUMN_RETRY_MS
+        }
+      }
+      if (deferred.size && retryTimer === undefined) retryTimer = setTimeout(retryColumnReads, COLUMN_RETRY_MS)
+      for (const id of ids) pending.delete(id)
+      if (items.length) changed = true
+    }
+  } finally {
+    loading = false
+  }
+  if (changed && addon.data.alive) {
+    needsSort = true
+    refreshItemsTree()
+  }
+}
+
+async function sortLoadedViews() {
+  const key = addon.data.registrations?.column
+  if (!needsSort || !key) return
+  needsSort = false
+  for (const win of Zotero.getMainWindows()) {
+    for (const view of win.ZoteroPane?.libraryViews ?? []) {
+      if (!addon.data.alive || win.closed) break
+      try {
+        const tree = view.loaded && view.itemsView
+        if (tree && tree.getSortFields().includes(key)) await tree.sort()
+      } catch (error) {
+        Zotero.debug(String(error))
+      }
+    }
+  }
+}
+
+function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string')
+}
+
+function decodeColumnData(text: string) {
+  try {
+    const value: unknown = JSON.parse(text)
+    if (
+      value &&
+      typeof value === 'object' &&
+      'counts' in value &&
+      'databases' in value &&
+      isStringList(value.counts) &&
+      isStringList(value.databases) &&
+      value.counts.length === value.databases.length
+    ) {
+      return { counts: value.counts, databases: value.databases }
+    }
+  } catch {
+    // An old or malformed cached value is an empty cell.
+  }
+  return null
+}
+
+const notifierCallback = {
+  notify(event: string, type: string, ids: number[] | string[]) {
+    if (event === 'refresh' && type === 'itemtree' && addon.data.alive) return sortLoadedViews()
+    if (event === 'add' && type === 'item' && addon.data.alive && getPref('fetchOnAdd') === 'true') enqueue(ids)
   },
 }
 
-// Progress window tracking
-let progressWindow: any
-let currentIndex = -1
-let totalItems = 0
-let itemsToUpdate: Zotero.Item[] = []
-let updatedCount = 0
-
-/** Close the manual update progress window and drop queue state (shutdown path). */
-function cancelManualUpdate() {
-  resetState()
-}
-
-/**
- * Reset the state of the citation count update process
- */
-function resetState() {
-  if (progressWindow) {
-    progressWindow.close()
-    progressWindow = null
-  }
-  currentIndex = -1
-  totalItems = 0
-  itemsToUpdate = []
-  updatedCount = 0
-}
-
-/**
- * Update citation counts for an array of items
- * @param items Array of Zotero items to update
- * @param operation Citation source to use (e.g., 'crossref')
- */
-function updateItems(items: Zotero.Item[], operations?: string[] | string, silent: boolean = false) {
-  // Filter out non-regular items
-  const regularItems = items.filter((item) => item.isRegularItem())
-
-  if (regularItems.length === 0) {
-    if (!silent) {
-      // Show message if no regular items are selected
-      new ztoolkit.ProgressWindow('Citation Counts', {
-        closeOnClick: true,
-      })
-        .createLine({
-          text: getString('progress-no-valid-items'),
-          type: 'error',
-        })
-        .show()
-        .startCloseTimer(3000)
-    }
-    return
-  }
-
-  const databases = Helpers.getDatabaseArray(operations)
-  if (databases.length === 0) {
-    // Nothing configured, or nothing this runtime supports. Bail out before the
-    // progress window opens; the user entry points show the degraded notice.
-    debugLog('Citation debug - No effective databases; skipping update queue')
-    return
-  }
-
-  resetState()
-  totalItems = regularItems.length
-  itemsToUpdate = Helpers.orderTitleItems(regularItems, databases)
-
-  if (!silent) {
-    // Create progress window
-    progressWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName)
-
-    progressWindow.createLine({
-      text: getString('progress-getting-citation-tallies'),
-      type: 'default',
-      progress: 0,
-    })
-  }
-
-  void runUpdateQueue(operations, silent)
-}
-
-/** Process manual updates sequentially until the queue completes or is cancelled. */
-async function runUpdateQueue(operations?: string[] | string, silent: boolean = false): Promise<void> {
-  for (currentIndex = 0; currentIndex < totalItems; currentIndex++) {
-    if (!addon.data.alive) break
-
-    if (!silent && progressWindow) {
-      const percent = Math.round((currentIndex / totalItems) * 100)
-      progressWindow.changeLine({
-        text: getString('progress-item-counter', { args: { current: currentIndex + 1, total: totalItems } }),
-        progress: percent,
-      })
-      progressWindow.show()
-    }
-
+/** Acquire once, outside both the title and identifier paths. */
+function updateItem(
+  item: Zotero.Item,
+  operations?: string[] | string,
+  automatic = false,
+  stillDue?: (item: Zotero.Item) => boolean,
+): Promise<boolean> {
+  return work.forItem(item.id, async () => {
     try {
-      // Manual updates bypass the ignored-item cache.
-      if (await updateItem(itemsToUpdate[currentIndex], operations, false)) updatedCount++
+      if (!canUpdate(item) || (stillDue && !stillDue(item))) return false
+      return await updateLocked(item, operations, automatic)
     } catch (e) {
-      if (isErrorNamed(e, 'AbortError')) break
-      ztoolkit.log('Error updating citation count for item', e)
+      if (isErrorNamed(e, 'AbortError')) throw e
+      Zotero.debug('Citation Tally: error updating item ' + item.id + ': ' + describeUpdateError(e))
     }
-  }
-
-  if (progressWindow) {
-    progressWindow.close()
-    progressWindow = null
-  }
-  if (!silent && addon.data.alive) {
-    const successWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName)
-    successWindow.createLine({
-      text: getString('progress-items-updated', { args: { count: updatedCount } }),
-      type: 'success',
-      progress: 100,
-    })
-    successWindow.show()
-    successWindow.startCloseTimer(4000)
-  }
+    return false
+  })
 }
 
-/**
- * Update a single item's citation count.
- *
- * Returns true only once a count has been written to the item, so each queue can
- * keep its own success tally rather than sharing one across concurrent runs.
- *
- * @param item Zotero item to update
- * @param operation Citation source to use
- * @param isAutoUpdate Whether this is called from auto-update (to respect unlisted cache)
- */
-async function updateItem(
+function canUpdate(item: Zotero.Item) {
+  return addon.data.alive && Zotero.Items.exists(item.id) && eligible(item)
+}
+
+async function updateLocked(
   item: Zotero.Item,
   operations?: string[] | string,
   isAutoUpdate: boolean = false,
 ): Promise<boolean> {
-  try {
-    debugLog('Citation debug - Updating item:', item.id, 'title:', item.getField('title'))
+  debugLog('Citation debug - Updating item:', item.id, 'title:', item.getField('title'))
 
-    const databases = Helpers.getDatabaseArray(operations)
-    if (databases.length === 0) {
-      debugLog('Citation debug - No databases configured, skipping item:', item.id)
-      return false
-    }
-
-    const data: CountArray = []
-    let titleUpdated = false
-    for (const operation of databases) {
-      const titleOnly =
-        operation === 'semanticscholar' &&
-        Helpers.titleLookupEnabled() &&
-        Helpers.getAllItemIdentifiers(item).length === 0
-      if (isAutoUpdate && !titleOnly && IgnoredItemsManager.isIgnored(item.id, operation, true)) {
-        debugLog(`Citation debug - Skipping ${operation} for item ${item.id} (marked as ignored)`)
-        continue
-      }
-
-      let result: LookupResult
-      let displayName = ''
-      if (operation === 'crossref') {
-        result = await DBInterface.getCrossrefCountEnhanced(item)
-        displayName = getOperationName(operation)
-      } else if (operation === 'inspire') {
-        result = await DBInterface.getInspireCountEnhanced(item)
-        displayName = getOperationName(operation)
-      } else if (operation === 'semanticscholar') {
-        if (titleOnly) {
-          result = await lookupItemTitle(item, isAutoUpdate)
-        } else {
-          result = await DBInterface.getSemanticScholarCountEnhanced(item)
-          if (result.status === 'success') {
-            const history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
-            delete history[String(item.id)]
-            setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
-          }
-        }
-        displayName = getOperationName(operation)
-      } else {
-        continue
-      }
-
-      // Once the plugin is shut down, don't write to the ignore cache or the item.
-      if (!addon.data.alive) return false
-
-      if (result.status === 'success' && result.count >= 0) {
-        IgnoredItemsManager.clearIgnoredItem(item.id, operation)
-        if (titleOnly) titleUpdated = true
-        else data.push({ title: displayName, count: result.count })
-      } else {
-        // Only an authoritative not-found is persistent; a missing identifier is
-        // cached for the session. Provider failures record nothing -- see
-        // `getIgnorePolicy`.
-        const policy = titleOnly ? 'none' : getIgnorePolicy(result.status, isAutoUpdate)
-        if (policy === 'session') {
-          IgnoredItemsManager.markAsIgnored(item.id, operation, 'no_identifier', false)
-        } else if (policy === 'persistent') {
-          IgnoredItemsManager.markAsIgnored(item.id, operation, 'not_found', true)
-        }
-        debugLog(`Citation debug - ${operation} for item ${item.id}: ${result.status} (${result.message ?? ''})`)
-      }
-    }
-
-    if (!addon.data.alive) return false
-    if (data.length > 0) {
-      await Core.setCitationCount(item, data)
-      return true
-    }
-    return titleUpdated
-  } catch (e) {
-    if (isErrorNamed(e, 'AbortError')) throw e
-    ztoolkit.log('Error updating citation count for item', e)
+  const databases = Helpers.getDatabaseArray(operations)
+  if (databases.length === 0) {
+    debugLog('Citation debug - No databases configured, skipping item:', item.id)
+    return false
   }
-  return false
+
+  const identity = JSON.stringify(Helpers.getAllItemIdentifiers(item))
+  const current = () => canUpdate(item) && JSON.stringify(Helpers.getAllItemIdentifiers(item)) === identity
+  const data: CountArray = []
+  let titleUpdated = false
+  for (const operation of databases) {
+    if (!current()) return false
+    const titleOnly =
+      operation === 'semanticscholar' &&
+      Helpers.titleLookupEnabled() &&
+      Helpers.getAllItemIdentifiers(item).length === 0
+    if (isAutoUpdate && !titleOnly && IgnoredItemsManager.isIgnored(item.id, operation, true)) {
+      debugLog(`Citation debug - Skipping ${operation} for item ${item.id} (marked as ignored)`)
+      continue
+    }
+
+    let result: LookupResult
+    if (operation === 'crossref') {
+      result = await DBInterface.getCrossrefCountEnhanced(item)
+    } else if (operation === 'inspire') {
+      result = await DBInterface.getInspireCountEnhanced(item)
+    } else if (operation === 'semanticscholar') {
+      if (titleOnly) {
+        result = await lookupItemTitle(item, isAutoUpdate)
+      } else {
+        result = await DBInterface.getSemanticScholarCountEnhanced(item)
+        if (!current()) return false
+        if (result.status === 'success') {
+          const history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
+          delete history[String(item.id)]
+          setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
+        }
+      }
+    } else {
+      continue
+    }
+
+    // Once the plugin is shut down, don't write to the ignore cache or the item.
+    if (!current()) return false
+
+    if (result.status === 'success' && result.count >= 0) {
+      IgnoredItemsManager.clearIgnoredItem(item.id, operation)
+      if (titleOnly) titleUpdated = true
+      else data.push({ title: getOperationName(operation), count: result.count })
+    } else {
+      // Only an authoritative not-found is persistent; a missing identifier is
+      // cached for the session. Provider failures record nothing -- see
+      // `getIgnorePolicy`.
+      const policy = titleOnly ? 'none' : getIgnorePolicy(result.status, isAutoUpdate)
+      if (policy === 'session') {
+        IgnoredItemsManager.markAsIgnored(item.id, operation, 'no_identifier', false)
+      } else if (policy === 'persistent') {
+        IgnoredItemsManager.markAsIgnored(item.id, operation, 'not_found', true)
+      }
+      debugLog(`Citation debug - ${operation} for item ${item.id}: ${result.status} (${result.message ?? ''})`)
+    }
+  }
+
+  if (!current()) return false
+  if (data.length > 0) {
+    await Core.setCitationCount(item, data)
+    return true
+  }
+  return titleUpdated
 }
 
 /** Look up the captured title, with retry history isolated from identifier lookups. */
@@ -1270,6 +1217,8 @@ async function lookupItemTitle(item: Zotero.Item, automatic: boolean): Promise<L
       item.setField('extra', kept.join('\n'))
       await item.saveTx({ skipDateModifiedUpdate: true })
     }
+    if (!canUpdate(item) || item.getField('title') !== title || Helpers.getAllItemIdentifiers(item).length)
+      return { count: -1, status: 'transient_error' }
     history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
     history[id] = { title, matched: false }
     setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
@@ -1282,12 +1231,14 @@ async function lookupItemTitle(item: Zotero.Item, automatic: boolean): Promise<L
     setPref('semanticScholarTitleHistory', serializeTitleHistory(history))
   }
   const result = await getSemanticScholarClient().lookupTitleCount(title)
-  if (!addon.data.alive || (item.getField('title') || '') !== title || Helpers.getAllItemIdentifiers(item).length > 0) {
+  if (!canUpdate(item) || (item.getField('title') || '') !== title || Helpers.getAllItemIdentifiers(item).length > 0) {
     return { count: -1, status: 'transient_error', message: 'Item changed during title lookup' }
   }
   if (result.status === 'success') {
     await Core.setCitationCount(item, [{ title: getOperationName('semanticscholar'), count: result.count }])
   }
+  if (!canUpdate(item) || item.getField('title') !== title || Helpers.getAllItemIdentifiers(item).length)
+    return { count: -1, status: 'transient_error' }
   history = parseTitleHistory(getPref('semanticScholarTitleHistory'))
   if (result.status === 'success') history[id] = { title, matched: true }
   if (result.status === 'no_title_match') {
@@ -1300,7 +1251,8 @@ async function lookupItemTitle(item: Zotero.Item, automatic: boolean): Promise<L
 
 class BasicRegistrar {
   static registerPrefs() {
-    void Zotero.PreferencePanes.register({
+    return Zotero.PreferencePanes.register({
+      scripts: [rootURI + 'content/preferences.js'],
       pluginID: addon.data.config.addonID,
       src: rootURI + 'content/preferences.xhtml',
       label: getString('prefs-title'),
@@ -1315,7 +1267,7 @@ class UIRegistrar {
    */
   static registerCitationColumn() {
     debugLog('Citation debug - Registering citation count column')
-    Zotero.ItemTreeManager.registerColumn({
+    return Zotero.ItemTreeManager.registerColumn({
       pluginID: addon.data.config.addonID,
       dataKey: 'citationCount',
       label: getString('column-citations'),
@@ -1323,17 +1275,18 @@ class UIRegistrar {
       // staticWidth: true,
       flex: 0,
       zoteroPersist: ['width', 'ordinal', 'hidden', 'sortDirection'],
-      dataProvider: (item: Zotero.Item) => {
-        // This runs once per visible row on every redraw, so it must stay cheap
-        // and silent. It previously logged `Object.keys(item)` and the item type
-        // on every call, and fetched the parent item from the database for
-        // attachments and notes -- all purely diagnostic.
-        const result = Core.getCitationCountForColumn(item)
-        // Avoid Zotero's empty-value sorting, which puts blanks first descending.
-        return result ? JSON.stringify(result) : '-'
+      dataProvider(item) {
+        try {
+          if (!(item instanceof Zotero.Item) || !item.isRegularItem()) return '-'
+          const result = Core.getCitationCountForColumn(item)
+          attempted.delete(item)
+          return result ? JSON.stringify(result) : '-'
+        } catch (error) {
+          if (addon.data.alive && isErrorNamed(error, 'UnloadedDataException')) requestColumnData(item)
+          return '-'
+        }
       },
-      // iconPath: 'chrome://zotero/skin/citations.png',
-      renderCell(index, data: any, column, isFirstColumn, doc) {
+      renderCell(index, data, column, isFirstColumn, doc) {
         const span = doc.createElement('span')
         span.className = `cell ${column.className}`
         span.style.textAlign = 'center'
@@ -1344,20 +1297,14 @@ class UIRegistrar {
           return span
         }
 
-        // Parse JSON data if it's a string
-        let parsedData: { counts: string[]; databases: string[] } | null = null
-        if (data && typeof data === 'string') {
-          try {
-            parsedData = JSON.parse(data)
-          } catch (e) {
-            // Display as text if JSON parsing fails
-            span.innerText = data
-            return span
-          }
+        const dataToUse = decodeColumnData(data)
+        if (!dataToUse) {
+          span.innerText = '-'
+          return span
         }
-
-        // Create colored spans for each count
-        const dataToUse = parsedData || data
+        const colors = doc.defaultView?.matchMedia('(prefers-color-scheme: dark)')?.matches
+          ? databaseColorsDark
+          : databaseColorsLight
         const useColors = getPref('useColors') === 'color' && dataToUse.databases.length > 1
 
         dataToUse.counts.forEach((count: string, idx: number) => {
@@ -1371,7 +1318,7 @@ class UIRegistrar {
           const countSpan = doc.createElement('span')
           countSpan.innerText = count
           if (useColors) {
-            countSpan.style.color = getDatabaseColors()[dataToUse.databases[idx]] || '#000'
+            countSpan.style.color = colors[dataToUse.databases[idx]] || '#000'
             countSpan.style.fontWeight = '500'
           }
           span.appendChild(countSpan)
@@ -1389,7 +1336,6 @@ class UIRegistrar {
         return span
       },
     })
-    debugLog('Citation debug - Column registration complete')
   }
 
   /**
@@ -1398,7 +1344,7 @@ class UIRegistrar {
   static registerNotifier() {
     // Registered once for the process, not once per window.
     if (notifierID !== null) return
-    notifierID = Zotero.Notifier.registerObserver(notifierCallback, ['item'])
+    notifierID = Zotero.Notifier.registerObserver(notifierCallback, ['item', 'itemtree'], 'citation-tally', 100)
   }
 
   /**
@@ -1410,6 +1356,11 @@ class UIRegistrar {
    * leak.
    */
   static unregisterNotifier() {
+    pending.clear()
+    deferred.clear()
+    clearTimeout(retryTimer)
+    retryTimer = undefined
+    needsSort = false
     if (notifierID === null) return
     Zotero.Notifier.unregisterObserver(notifierID)
     notifierID = null
@@ -1443,7 +1394,7 @@ class UIRegistrar {
    * Register a context menu item to update citation counts for selected items
    */
   static registerCitationCountMenuItem() {
-    Zotero.MenuManager.registerMenu({
+    return Zotero.MenuManager.registerMenu({
       menuID: `${addon.data.config.addonID}-update-citations`,
       pluginID: addon.data.config.addonID,
       target: 'main/library/item',
@@ -1451,19 +1402,16 @@ class UIRegistrar {
         {
           menuType: 'menuitem',
           l10nID: getLocaleID('menuitem-update-citation-tallies'),
-          icon: 'chrome://zotero/skin/toolbar-advanced-search.png',
-          onShowing: () => {
-            try {
-              const zoteroPane = Zotero.getActiveZoteroPane()
-              if (!zoteroPane) return false
-              const selectedItems = zoteroPane.getSelectedItems()
-              if (!selectedItems || selectedItems.length === 0) return false
-              return selectedItems.some((item) => item.isRegularItem())
-            } catch {
-              return false
-            }
+          icon: `chrome://${addon.data.config.addonRef}/content/icons/tally.svg`,
+          onShowing: (_, context) => {
+            context.setVisible(Boolean(context.items?.some(eligible)))
           },
-          onCommand: () => addon.hooks.onDialogEvents('updateCitationCounts'),
+          onCommand: (_, context) => {
+            const owner = context.menuElem?.ownerDocument?.defaultView ?? null
+            const ids = context.items?.map((item) => item.id) ?? []
+            notifySemanticScholarUnavailable(owner)
+            enqueue(ids, owner)
+          },
         },
       ],
     })
@@ -1472,8 +1420,8 @@ class UIRegistrar {
   /**
    * Register a menubar item to retally outdated item citations
    */
-  static registerRetallyCitationsMenuItem() {
-    Zotero.MenuManager.registerMenu({
+  static registerRetallyCitationsMenuItem(run: (owner: Window | null) => void) {
+    return Zotero.MenuManager.registerMenu({
       menuID: `${addon.data.config.addonID}-retally-citations`,
       pluginID: addon.data.config.addonID,
       target: 'main/menubar/tools',
@@ -1481,27 +1429,10 @@ class UIRegistrar {
         {
           menuType: 'menuitem',
           l10nID: getLocaleID('menuitem-retally-outdated-citations'),
-          onCommand: () => addon.hooks.onDialogEvents('retallyOutdatedCitations'),
+          onCommand: (_, context) => run(context.menuElem?.ownerDocument?.defaultView ?? null),
         },
       ],
     })
-  }
-}
-
-class UX {
-  /**
-   * Update citation counts for all selected items
-   */
-  static updateSelectedItemsCitationCounts() {
-    // Surface the runtime-degraded state at action time (no-op in full mode).
-    notifySemanticScholarUnavailable()
-
-    // Get selected items. No active pane means nothing is selected.
-    const zoteroPane = Zotero.getActiveZoteroPane()
-    if (!zoteroPane) return
-    const items = zoteroPane.getSelectedItems()
-
-    updateItems(items)
   }
 }
 
@@ -1512,7 +1443,6 @@ export {
   Helpers,
   UIRegistrar,
   BasicRegistrar,
-  UX,
   updateItem,
   scheduleMonthlyCleanup,
   cancelMonthlyCleanup,

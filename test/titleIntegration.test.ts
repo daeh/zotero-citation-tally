@@ -4,6 +4,9 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 
+import * as errors from '../src/utils/errors.ts'
+import * as apiKey from '../src/utils/apiKey.ts'
+import { WorkScope } from '../src/utils/work.ts'
 import * as extraField from '../src/utils/extraField.ts'
 import * as identifiers from '../src/utils/identifiers.ts'
 import * as ignoreStore from '../src/utils/ignoreStore.ts'
@@ -30,7 +33,9 @@ function fixture() {
     },
     saveTx: async () => {},
     isRegularItem: () => true,
+    isEditable: () => true,
   }
+  const addon = { data: { alive: true } }
   const calls: string[] = []
   let response = { count: 8, status: 'success' }
   let onRequest = () => {}
@@ -49,9 +54,10 @@ function fixture() {
     },
     '../utils/locale': { getString: () => 'Semantic Scholar' },
     '../utils/log': { debugLog: () => {} },
-    '../utils/errors': { isErrorNamed: () => false },
+    '../utils/errors': errors,
     './citationTypes': citationTypes,
     './ignorePolicy': ignorePolicy,
+    './items': { work: new WorkScope(), eligible: () => true },
     './semanticScholarClient': {
       isSemanticScholarAvailable: () => true,
       getSemanticScholarClient: () => ({
@@ -72,7 +78,8 @@ function fixture() {
     exports,
     require: (name: string) => modules[name] ?? {},
     Temporal,
-    addon: { data: { alive: true } },
+    Zotero: { Items: { exists: () => true }, debug: () => {} },
+    addon,
     ztoolkit: { log: () => {} },
   })
   const scanExports: Record<string, any> = {}
@@ -88,6 +95,8 @@ function fixture() {
   return {
     due: () => scanExports.freshness(item)[0],
     fields,
+    item,
+    addon,
     prefs,
     calls,
     update: (automatic = false) => exports.updateItem(item, undefined, automatic),
@@ -135,6 +144,35 @@ test('temporary failure has no no-match penalty and an in-flight edit cannot sav
   assert.equal(f.fields.extra, 'Citation Key: example')
 })
 
+test('disable during a title save leaves the completed write alone and stops history updates', async () => {
+  const f = fixture()
+  const saved = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  f.item.saveTx = () => {
+    started.resolve()
+    return saved.promise
+  }
+  const update = f.update()
+  await started.promise
+  const before = f.prefs.semanticScholarTitleHistory
+  f.addon.data.alive = false
+  saved.resolve()
+  assert.equal(await update, false)
+  assert.equal(f.prefs.semanticScholarTitleHistory, before)
+  assert.match(f.fields.extra, /Citations: 8/)
+})
+
+test('a DOI added during title cleanup prevents a stale title request', async () => {
+  const f = fixture()
+  await f.update()
+  f.fields.title = 'New title'
+  f.item.saveTx = async () => {
+    f.fields.DOI = '10.1000/example'
+  }
+  assert.equal(await f.update(), false)
+  assert.deepEqual(f.calls, ['First title'])
+})
+
 test('blank edited titles clear previous counts without sending a request', async () => {
   const f = fixture()
   await f.update()
@@ -170,9 +208,19 @@ test('preferences toggle remembers its value while database tracking disables it
       listeners[event] = fn
     },
   }
-  const input = { value: 'crossref', addEventListener: () => {} }
+  const input = {
+    value: 'crossref',
+    addEventListener: (type: string, fn: () => void) => {
+      listeners[type] = fn
+    },
+  }
+  const pane: Record<string, (event: unknown) => void> = {}
   const window = {
+    addEventListener: () => {},
     document: {
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        pane[type] = fn
+      },
       querySelector: (selector: string) =>
         selector.endsWith('-semanticScholarTitleLookup')
           ? toggle
@@ -181,7 +229,30 @@ test('preferences toggle remembers its value while database tracking disables it
             : null,
     },
   }
+  const exports = preferenceFixture(prefs)
+  exports.bindPrefsPane(window)
+  pane.load({ target: { id: 'citationtally-preferences' } })
+  assert.equal(toggle.disabled, true)
+  assert.equal(toggle.checked, true)
+  input.value = 'semanticscholar'
+  listeners.focusout()
+  assert.equal(toggle.disabled, false)
+  assert.equal(toggle.checked, true)
+  input.value = 'invalid'
+  listeners.focusout()
+  assert.equal(toggle.disabled, false, 'invalid drafts do not change saved eligibility')
+  input.value = 'crossref'
+  listeners.focusout()
+  assert.equal(toggle.disabled, true)
+  assert.equal(prefs.semanticScholarTitleLookup, true)
+})
+
+function preferenceFixture(
+  prefs: Record<string, unknown>,
+  commitAndValidate?: (key: string, signal: AbortSignal) => Promise<unknown>,
+) {
   const modules: Record<string, unknown> = {
+    '../utils/apiKey': apiKey,
     '../../package.json': { config: { addonRef: 'citationtally' } },
     '../utils/prefs': {
       getPref: (key: string) => prefs[key],
@@ -191,27 +262,77 @@ test('preferences toggle remembers its value while database tracking disables it
     },
     './citationTypes': citationTypes,
     './preferenceMessages': preferenceMessages,
-    './semanticScholarClient': { isSemanticScholarAvailable: () => true },
+    './semanticScholarClient': {
+      isSemanticScholarAvailable: () => true,
+      getSemanticScholarClient: () => ({ commitAndValidate }),
+    },
     './degradedNotice': { notifySemanticScholarUnavailable: () => {} },
   }
-  const exports: Record<string, any> = {}
+  const exports = {}
+  const addon = { data: { alive: true } }
   const source = readFileSync(new URL('../src/modules/preferenceScript.ts', import.meta.url), 'utf8')
   const code = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ESNext },
   }).outputText
-  runInNewContext(code, { exports, require: (name: string) => modules[name] ?? {}, addon: { data: {} } })
-  exports.registerPrefsScripts(window)
-  assert.equal(toggle.disabled, true)
-  assert.equal(toggle.checked, true)
-  input.value = 'semanticscholar'
-  exports.validateDatabaseOrderUI(window)
-  assert.equal(toggle.disabled, false)
-  assert.equal(toggle.checked, true)
-  input.value = 'invalid'
-  exports.validateDatabaseOrderUI(window)
-  assert.equal(toggle.disabled, false, 'invalid drafts do not change saved eligibility')
-  input.value = 'crossref'
-  exports.validateDatabaseOrderUI(window)
-  assert.equal(toggle.disabled, true)
-  assert.equal(prefs.semanticScholarTitleLookup, true)
+  runInNewContext(code, { exports, require: (name: string) => modules[name] ?? {}, addon, AbortController })
+  return { addon, ...(exports as { bindPrefsPane(win: object): void; closePrefsPanes(): void }) }
+}
+
+class Control extends EventTarget {
+  value = ''
+  disabled = false
+}
+
+test('preference panes save dirty drafts on unload or disable and isolate pending validations', async () => {
+  const prefs = { semanticScholarApiKey: 'old' }
+  const probes: AbortSignal[] = []
+  const pending = Promise.withResolvers<unknown>()
+  const plugin = preferenceFixture(prefs, async (_, signal) => {
+    probes.push(signal)
+    return pending.promise
+  })
+  const input = new Control()
+  const button = new Control()
+  const id = '#zotero-prefpane-citationtally-semanticScholarApiKey'
+  const elements = new Map([
+    [id, input],
+    [id + '-validate', button],
+  ])
+  const doc = Object.assign(new EventTarget(), {
+    id: 'unrelated',
+    querySelector: (selector: string) => elements.get(selector),
+  })
+  const win = Object.assign(new EventTarget(), { document: doc })
+  plugin.bindPrefsPane(win)
+  plugin.bindPrefsPane(win)
+  doc.dispatchEvent(new Event('load'))
+  assert.equal(input.value, '')
+  doc.id = 'citationtally-preferences'
+  doc.dispatchEvent(new Event('load'))
+  assert.equal(input.value, 'old')
+  input.value = '  draft  '
+  input.dispatchEvent(new Event('input'))
+  doc.dispatchEvent(new Event('load'))
+  assert.equal(input.value, '  draft  ')
+  button.dispatchEvent(new Event('command'))
+  assert.equal(probes.length, 1)
+  doc.dispatchEvent(new Event('unload'))
+  assert.equal(probes[0].aborted, true)
+  assert.equal(prefs.semanticScholarApiKey, 'draft')
+  button.dispatchEvent(new Event('command'))
+  assert.equal(probes.length, 1, 'unloaded controls cannot issue requests')
+
+  plugin.bindPrefsPane(win)
+  doc.dispatchEvent(new Event('load'))
+  assert.equal(input.value, 'draft')
+  button.dispatchEvent(new Event('command'))
+  assert.equal(probes.length, 2)
+  assert.equal(probes[1].aborted, false)
+  plugin.addon.data.alive = false
+  plugin.closePrefsPanes()
+  assert.equal(probes[1].aborted, true)
+  pending.resolve({ normalizedKey: 'draft', status: 'valid', removedCharacters: [] })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(button.disabled, true, 'late probes must not re-enable detached controls')
+  assert.equal(probes.length, 2)
 })

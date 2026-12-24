@@ -115,7 +115,18 @@ function createHarness(options: HarnessOptions = {}) {
   const servicesTarget: Record<string, any> = {
     io: { newURI: (uri: string) => ({ spec: uri }) },
     scriptloader: {
-      loadSubScript: (_uri: string, scope: Record<string, any>) => {
+      loadSubScriptWithOptions: (
+        uri: string,
+        options: {
+          target: Record<string, unknown>
+          ignoreCache: boolean
+          allowUnsafeURL: boolean
+        },
+      ) => {
+        assert.equal(uri, 'root/content/scripts/__addonRef__.js')
+        assert.equal(options.ignoreCache, true)
+        assert.equal(options.allowUnsafeURL, true)
+        const scope = options.target
         counters.loadSubScript++
         capturedCtxs.push(scope)
         // The bundle installs the addon instance; the startup hook call needs it.
@@ -136,6 +147,7 @@ function createHarness(options: HarnessOptions = {}) {
 
   const vmGlobal: Record<string, any> = {
     Services: services,
+    ChromeUtils: { now: () => 123.456 },
     Zotero: zotero,
     APP_SHUTDOWN: 'APP_SHUTDOWN',
     ADDON_DISABLE: 'ADDON_DISABLE',
@@ -159,11 +171,14 @@ function createHarness(options: HarnessOptions = {}) {
         importCalls.push([...names])
         options.onImport?.(names, vmGlobal)
       },
-      now: () => 123.456,
     },
   }
 
   vm.createContext(vmGlobal)
+  vm.runInContext(
+    'for (const c of [Array, Object, Promise, String]) {Object.freeze(c.prototype); Object.freeze(c)}',
+    vmGlobal,
+  )
   new vm.Script(bootstrapSource, { filename: 'addon/bootstrap.js' }).runInContext(vmGlobal)
 
   const params = { id: 'dev@daeh.info', version: '0.0.15', resourceURI: null, rootURI: 'root/' }
@@ -298,7 +313,7 @@ test('all-fail floor: startup completes with diagnostic stubs and working shims'
   assert.equal(typeof ctx.AbortSignal.any, 'function', 'typeof probes must not throw')
   assert.throws(() => ctx.AbortSignal.any([]), /AbortSignal\.any is unavailable in this Zotero runtime/)
   assert.throws(() => ctx.AbortSignal.timeout(1), /AbortSignal\.timeout is unavailable in this Zotero runtime/)
-  assert.equal(typeof ctx.performance.now(), 'number')
+  assert.equal(ctx.performance.now(), 123.456)
 
   let ran = false
   ctx.queueMicrotask(() => {
@@ -307,6 +322,19 @@ test('all-fail floor: startup completes with diagnostic stubs and working shims'
   assert.equal(ran, false, 'queueMicrotask must be asynchronous')
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(ran, true)
+})
+
+test('disable during initialization cannot install a stale bundle after re-enable', async () => {
+  const harness = createHarness({ onImport: installWorkingPair })
+  const initialization = Promise.withResolvers<void>()
+  harness.vmGlobal.Zotero.initializationPromise = initialization.promise
+  const stale = harness.startup()
+  await harness.shutdown('ADDON_DISABLE')
+  const current = harness.startup()
+  initialization.resolve()
+  await Promise.all([stale, current])
+  assert.equal(harness.ctxCount(), 1)
+  assert.equal(harness.counters.onStartup, 1)
 })
 
 test('scope reuse across disable/enable: persisted imports are not repeated', async () => {
@@ -333,4 +361,16 @@ test('a rejecting shutdown hook still destructs the chrome handle', async () => 
   }
   await assert.rejects(harness.shutdown('ADDON_DISABLE'), /teardown failure/)
   assert.equal(harness.counters.destruct, 1)
+})
+
+test('app shutdown cancels work without tearing down application chrome', async () => {
+  const harness = createHarness()
+  let stopped = false
+  harness.hooks.onShutdown = async () => {
+    stopped = true
+  }
+  await harness.startup()
+  await harness.shutdown('APP_SHUTDOWN')
+  assert.equal(stopped, true)
+  assert.equal(harness.counters.destruct, 0)
 })

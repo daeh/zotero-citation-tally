@@ -34,7 +34,7 @@ export default defineConfig({
           __env__: `"${process.env.NODE_ENV}"`,
         },
         bundle: true,
-        target: 'firefox140',
+        target: 'firefox153',
         outfile: `.scaffold/build/addon/content/scripts/${pkg.config.addonRef}.js`,
       },
     ],
@@ -44,6 +44,10 @@ export default defineConfig({
     // Only this directory is bundled into the Zotero test window; the Node
     // unit tests under test/ must not be swept into the browser environment.
     entries: 'test/zotero',
+    prefs: {
+      [pkg.config.prefsPrefix + '.fetchOnAdd']: 'false',
+      [pkg.config.prefsPrefix + '.autoUpdate']: 'never',
+    },
     mocha: {
       timeout: 30000,
     },

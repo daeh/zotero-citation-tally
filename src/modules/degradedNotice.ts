@@ -14,6 +14,7 @@ const NOTICE_CLOSE_MS = 8000
 
 let proactiveNoticeShown = false
 let degradedLogged = false
+let noticeOwner: Window | undefined
 let noticeToast: { close: () => void } | null = null
 
 function semanticScholarConfigured(): boolean {
@@ -31,9 +32,8 @@ function logDegradedOnce(): void {
   Zotero.logError(new Error('Citation Tally: Semantic Scholar is unavailable in this Zotero runtime'))
 }
 
-function showNoticeToast(): boolean {
-  const win = Zotero.getMainWindow() as Window | null | undefined
-  if (!win) return false
+function showNoticeToast(win: Window | null = Zotero.getMainWindow()): boolean {
+  if (!win || win.closed || !addon.data.alive) return false
   closeDegradedNotice()
   const toast = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
     window: win,
@@ -41,6 +41,7 @@ function showNoticeToast(): boolean {
     closeTime: NOTICE_CLOSE_MS,
   })
   toast.createLine({ text: getString('semantic-scholar-unavailable'), type: 'fail' }).show()
+  noticeOwner = win
   noticeToast = toast
   return true
 }
@@ -67,19 +68,21 @@ export function maybeShowProactiveDegradedNotice(): void {
  * Shown at user action time: update-selected, retally, or saving a database
  * order that includes Semantic Scholar. A notice must never break the action.
  */
-export function notifySemanticScholarUnavailable(): void {
+export function notifySemanticScholarUnavailable(owner?: Window | null): void {
   try {
     if (isSemanticScholarAvailable()) return
     if (!semanticScholarConfigured()) return
     logDegradedOnce()
-    showNoticeToast()
+    showNoticeToast(owner)
   } catch (e) {
     ztoolkit.log(`Citation Tally: degraded notice failed: ${String(e)}`)
   }
 }
 
 /** Drop the window reference (main-window unload and shutdown). */
-export function closeDegradedNotice(): void {
+export function closeDegradedNotice(owner?: Window): void {
+  if (owner && owner !== noticeOwner) return
+  noticeOwner = undefined
   if (noticeToast !== null) {
     try {
       noticeToast.close()

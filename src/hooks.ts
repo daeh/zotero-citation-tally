@@ -1,19 +1,15 @@
-import { cancelAutomaticUpdate, startAutomaticUpdate } from './modules/citationAutoupdate'
+import { startAutomaticUpdate } from './modules/citationAutoupdate'
 import {
-  abortInFlightLookups,
   BasicRegistrar,
   cancelManualUpdate,
   cancelMonthlyCleanup,
   scheduleMonthlyCleanup,
   UIRegistrar,
-  UX,
 } from './modules/citationTally'
-import {
-  closeDegradedNotice,
-  maybeShowProactiveDegradedNotice,
-  notifySemanticScholarUnavailable,
-} from './modules/degradedNotice'
-import { registerPrefsScripts, validateApiKeyUI, validateDatabaseOrderUI } from './modules/preferenceScript'
+import { closeDegradedNotice, maybeShowProactiveDegradedNotice } from './modules/degradedNotice'
+import { work } from './modules/items'
+import { bindPrefsPane, closePrefsPanes } from './modules/preferenceScript'
+import { closeFeedback } from './modules/progress'
 import {
   closeSemanticScholarWarning,
   flushPendingSemanticScholarWarning,
@@ -21,9 +17,17 @@ import {
   isSemanticScholarAvailable,
   shutdownSemanticScholarClient,
 } from './modules/semanticScholarClient'
-import { getString, initLocale } from './utils/locale'
+import { initLocale } from './utils/locale'
 
-async function onStartup() {
+let ready = false
+let startup: Promise<void> | undefined
+const windows = new Set<_ZoteroTypes.MainWindow>()
+
+function onStartup() {
+  return (startup ??= initialize())
+}
+
+async function initialize() {
   await Promise.all([Zotero.initializationPromise, Zotero.unlockPromise, Zotero.uiReadyPromise])
   // A disable during the waits above must not initialize anything.
   if (!addon.data.alive) return
@@ -32,7 +36,11 @@ async function onStartup() {
 
   addon.data.runtimeBridge = _globalThis.__runtimeBridgeReport
 
-  BasicRegistrar.registerPrefs()
+  const prefs = await BasicRegistrar.registerPrefs()
+  if (!addon.data.alive) {
+    Zotero.PreferencePanes.unregister(prefs)
+    return
+  }
 
   // Key changes must be observed before any lookup can start. In the degraded
   // runtime the client is never constructed, but startup still has to finish.
@@ -43,17 +51,14 @@ async function onStartup() {
   // Register citation count notifier to detect new items
   UIRegistrar.registerNotifier()
 
-  // Register custom column for citation counts
-  UIRegistrar.registerCitationColumn()
-
-  // Process-wide registrations. These used to live in onMainWindowLoad, which
-  // runs once per main window, so a second window re-registered the menus and
-  // orphaned the first window's preference-observer ids.
-  UIRegistrar.registerCitationCountMenuItem()
-  UIRegistrar.registerRetallyCitationsMenuItem()
+  const column = UIRegistrar.registerCitationColumn()
+  const selection = UIRegistrar.registerCitationCountMenuItem()
+  const retally = UIRegistrar.registerRetallyCitationsMenuItem((owner) => void startAutomaticUpdate('manual', owner))
+  if (!column || !selection || !retally || !prefs) throw new Error('Citation Tally registration failed')
+  addon.data.registrations = { column, selection, retally, prefs }
   UIRegistrar.registerThemeObservers()
-
-  await Promise.all(Zotero.getMainWindows().map((win) => onMainWindowLoad(win)))
+  ready = true
+  for (const win of Zotero.getMainWindows()) onMainWindowLoad(win)
 
   // A disable during window setup must not start background work.
   if (!addon.data.alive) return
@@ -69,59 +74,21 @@ async function onStartup() {
   addon.data.initialized = true
 }
 
-async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
-  // The toolkit is process-wide and is created once in the Addon constructor.
-  // Re-creating it here simply replaced the shared instance on every window.
-  win.MozXULElement.insertFTLIfNeeded(`${addon.data.config.addonRef}-addon.ftl`)
-
-  const popupWin = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
-    closeOnClick: true,
-    closeTime: -1,
-  })
-    .createLine({
-      text: getString('startup-begin'),
-      type: 'default',
-      progress: 0,
-    })
-    .show()
-
-  await new Promise((resolve) => setTimeout(resolve, 1000))
-  if (!addon.data.alive) {
-    // Woken late, after shutdown. Close the popup this hook created and register nothing.
-    popupWin.close()
-    return
-  }
-  popupWin.changeLine({
-    progress: 30,
-    text: getString('startup-progress', { args: { percent: 30, message: getString('startup-begin') } }),
-  })
-
-  // Per-window: system theme changes are observed through this window's
-  // MediaQueryList, and removed again when it unloads.
+function onMainWindowLoad(win: _ZoteroTypes.MainWindow) {
+  if (!ready || !addon.data.alive || win.closed || windows.has(win)) return
+  windows.add(win)
+  win.MozXULElement.insertFTLIfNeeded(addon.data.config.addonRef + '-addon.ftl')
   UIRegistrar.registerWindowThemeListener(win)
-
-  popupWin.changeLine({
-    progress: 100,
-    text: getString('startup-progress', { args: { percent: 100, message: getString('startup-finish') } }),
-  })
-  popupWin.startCloseTimer(1000)
-
-  // Display a key-rejection warning that was deferred until a window existed.
   flushPendingSemanticScholarWarning()
-
-  // Tell users whose configuration includes Semantic Scholar when this runtime
-  // can't support it. Does nothing in the normal full-capability runtime.
   maybeShowProactiveDegradedNotice()
 }
 
-function onMainWindowUnload(win: Window): void {
-  // Only this window's resources. `ztoolkit.unregisterAll()` used to run here,
-  // which tore down registrations still needed by any other open window; it now
-  // runs once, at shutdown.
+function onMainWindowUnload(win: _ZoteroTypes.MainWindow) {
+  windows.delete(win)
   UIRegistrar.unregisterWindowThemeListener(win)
-  closeSemanticScholarWarning()
-  closeDegradedNotice()
-  addon.data.dialog?.window?.close()
+  closeFeedback(win)
+  closeSemanticScholarWarning(win)
+  closeDegradedNotice(win)
 }
 
 /** Run every teardown step even when one throws; log failures and continue. */
@@ -137,17 +104,20 @@ function runTeardownSteps(steps: readonly (() => void)[]): void {
 
 function onShutdown(): void {
   // Set before teardown so reentrant callbacks already see the plugin as dead.
+  if (!addon.data.alive) return
   addon.data.alive = false
+  addon.data.initialized = false
+  ready = false
+  windows.clear()
   // Cancel work before unregistering UI. Every step has to run: if one throws and
   // the delete below is skipped, the stale Zotero[addonInstance] makes the
   // index.ts guard keep the old instance when the plugin is re-enabled.
   runTeardownSteps([
-    () => cancelAutomaticUpdate(),
-    () => cancelMonthlyCleanup(),
-    () => cancelManualUpdate(),
-    // Cancel in-flight Crossref/INSPIRE requests too; without a deadline they
-    // could otherwise outlive the plugin.
-    () => abortInFlightLookups(),
+    () => work.stop(),
+    cancelMonthlyCleanup,
+    cancelManualUpdate,
+    closePrefsPanes,
+    () => closeFeedback(),
     () => UIRegistrar.unregisterNotifier(),
     () => shutdownSemanticScholarClient(),
     () => closeDegradedNotice(),
@@ -156,56 +126,7 @@ function onShutdown(): void {
     () => addon.data.dialog?.window?.close(),
   ])
   // Remove addon object
-  // @ts-expect-error addon instance is injected at runtime
-  delete Zotero[addon.data.config.addonInstance]
+  Reflect.deleteProperty(Zotero, addon.data.config.addonInstance)
 }
 
-/**
- * Dispatcher for Preference UI events.
- * Any operations should be placed in a function to keep this function clear.
- * @param type event type
- * @param data event data
- */
-function onPrefsEvent(type: string, data: Record<string, any>) {
-  switch (type) {
-    case 'load':
-      void registerPrefsScripts(data.window)
-      break
-    case 'validateDatabases':
-      validateDatabaseOrderUI(data.window)
-      break
-    case 'validateApiKey':
-      void validateApiKeyUI(data.window)
-      break
-    default:
-      return
-  }
-}
-
-function onDialogEvents(type: string) {
-  switch (type) {
-    case 'updateCitationCounts':
-      UX.updateSelectedItemsCitationCounts()
-      break
-    case 'retallyOutdatedCitations':
-      // Surface the degraded runtime at action time. Does nothing in full mode.
-      notifySemanticScholarUnavailable()
-      void startAutomaticUpdate(false, 'manual') // false = show progress UI
-      break
-    default:
-      break
-  }
-}
-
-// Add your hooks here. For element click, etc.
-// Keep in mind hooks only do dispatch. Don't add code that does real jobs in hooks.
-// Otherwise the code would be hard to read and maintain.
-
-export default {
-  onStartup,
-  onShutdown,
-  onMainWindowLoad,
-  onMainWindowUnload,
-  onPrefsEvent,
-  onDialogEvents,
-}
+export default { onStartup, onShutdown, onMainWindowLoad, onMainWindowUnload, bindPrefsPane }

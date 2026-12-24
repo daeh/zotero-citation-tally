@@ -1,5 +1,4 @@
 declare const _globalThis: {
-  [key: string]: any
   Zotero: _ZoteroTypes.Zotero
   ztoolkit: ZToolkit
   addon: typeof addon
@@ -24,6 +23,13 @@ declare interface MozXULElementStatics {
 }
 
 declare namespace _ZoteroTypes {
+  interface ZoteroPane {
+    readonly libraryViews: readonly {
+      loaded: boolean
+      itemsView?: { getSortFields(): string[]; sort(): Promise<void> }
+    }[]
+  }
+
   interface MainWindow {
     MozXULElement: MozXULElementStatics
   }
@@ -37,4 +43,4 @@ declare const rootURI: string
 
 declare const addon: import('../src/addon').default
 
-declare const __env__: 'production' | 'development'
+declare const __env__: 'production' | 'development' | 'test'

@@ -7,7 +7,7 @@
     type="text/css"
     href="chrome://__addonRef__/content/preferences.css" />
 </linkset>
-<vbox onload="Zotero.__addonInstance__.hooks.onPrefsEvent('load', { window })">
+<vbox id="__addonRef__-preferences">
   <groupbox>
     <label
       data-l10n-id="pref-citation-databases"
@@ -35,8 +35,7 @@
           <button
             id="zotero-prefpane-__addonRef__-validate-databases"
             data-l10n-id="pref-validate-button"
-            style="margin-left: 10px"
-            oncommand="Zotero.__addonInstance__.hooks.onPrefsEvent('validateDatabases', { window })" />
+            style="margin-left: 10px" />
         </hbox>
         <html:div
           id="zotero-prefpane-__addonRef__-database-status"
@@ -157,8 +156,7 @@
           <button
             id="zotero-prefpane-__addonRef__-semanticScholarApiKey-validate"
             data-l10n-id="pref-validate-button"
-            style="margin-left: 8px"
-            oncommand="Zotero.__addonInstance__.hooks.onPrefsEvent('validateApiKey', { window })" />
+            style="margin-left: 8px" />
         </hbox>
         <html:div
           id="zotero-prefpane-__addonRef__-semanticScholarApiKey-status"

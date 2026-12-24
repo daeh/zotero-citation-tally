@@ -35,12 +35,6 @@ const TONE_COLORS: Record<StatusTone, string> = {
   none: '',
 }
 
-// Draft state is shared by the single preferences pane.
-let apiKeyDirty = false
-let apiKeyDraftRevision = 0
-let apiKeyProbeController: AbortController | null = null
-let apiKeyOpSeq = 0
-
 // `Element` rather than `HTMLElement`, because the pane mixes XUL and HTML, and
 // XULButtonElement is not an HTMLElement.
 function byId<T extends Element = Element>(window: Window, id: string): T | null {
@@ -120,182 +114,203 @@ function syncValidateEnabled(window: Window): void {
   setValidateEnabled(window, input !== null && normalizeApiKey(input.value).key !== '')
 }
 
-/** Store and validate the field unless its value changes while the request is pending. */
-async function commitAndRender(window: Window): Promise<void> {
-  const input = getApiKeyInput(window)
-  if (!input) return
-  if (!isSemanticScholarAvailable()) {
-    // Degraded runtime. No controller, no request, and dirty/op/probe state untouched.
-    renderApiKeyStatus(window, 'unavailable')
-    return
-  }
-  const revisionAtStart = apiKeyDraftRevision
-  const op = ++apiKeyOpSeq
-  // Repeated validation of the same value shares one live request. Editing the field aborts it.
-  const controller = apiKeyProbeController?.signal.aborted === false ? apiKeyProbeController : new AbortController()
-  apiKeyProbeController = controller
+const panes = new Map<Document, () => void>()
 
-  renderApiKeyStatus(window, 'checking')
-  setValidateEnabled(window, false)
-  let result: CommitResult
-  try {
-    result = await getSemanticScholarClient()
-      .commitAndValidate(input.value, controller.signal)
-      .finally(() => {
-        // Controllers can outlive their requests, so only the newest operation may re-enable the button.
-        if (op === apiKeyOpSeq) syncValidateEnabled(window)
-      })
-  } catch (e) {
-    // The pane must never stick at "Checking…". Same stale-op guards as the success path.
-    ztoolkit.log(`API key validation failed unexpectedly: ${String(e)}`)
-    if (op === apiKeyOpSeq) syncValidateEnabled(window)
+export function closePrefsPanes() {
+  for (const dispose of [...panes.values()]) {
+    try {
+      dispose()
+    } catch (error) {
+      Zotero.debug('Citation Tally: failed to close preferences: ' + String(error))
+    }
+  }
+}
+
+/** Register before insertion. Each pane owns its edits, requests, and event handlers. */
+export function bindPrefsPane(win: Window) {
+  const doc = win.document
+  if (!addon.data.alive || panes.has(doc)) return
+  const cleanup: (() => void)[] = []
+  let loaded = false
+  let apiKeyDirty = false
+  let apiKeyDraftRevision = 0
+  let apiKeyProbeController: AbortController | null = null
+  let apiKeyOpSeq = 0
+
+  function listen(target: EventTarget | null, type: string, fn: (event: Event) => void, capture = false) {
+    if (!target) return
+    target.addEventListener(type, fn, capture)
+    cleanup.push(() => target.removeEventListener(type, fn, capture))
+  }
+
+  function dispose() {
+    if (!panes.delete(doc)) return
+    try {
+      const input = apiKeyDirty && getApiKeyInput(win)
+      if (input) setPref('semanticScholarApiKey', normalizeApiKey(input.value).key)
+    } finally {
+      apiKeyOpSeq++
+      apiKeyProbeController?.abort()
+      for (const remove of cleanup.splice(0)) remove()
+    }
+  }
+
+  panes.set(doc, dispose)
+  function handle(event: Event) {
+    const target = event.target
+    if (!target || !('id' in target) || target.id !== config.addonRef + '-preferences') return
+    if (event.type === 'unload') dispose()
+    else if (!loaded && addon.data.alive) {
+      loaded = true
+      bindPrefEvents(win)
+    }
+  }
+  listen(doc, 'load', handle, true)
+  listen(doc, 'unload', handle, true)
+  listen(win, 'unload', dispose)
+  /** Store and validate the field unless its value changes while the request is pending. */
+  async function commitAndRender(window: Window): Promise<void> {
+    const input = getApiKeyInput(window)
+    if (!input) return
+    if (!isSemanticScholarAvailable()) {
+      // Degraded runtime. No controller, no request, and dirty/op/probe state untouched.
+      renderApiKeyStatus(window, 'unavailable')
+      return
+    }
+    const revisionAtStart = apiKeyDraftRevision
+    const op = ++apiKeyOpSeq
+    // Repeated validation of the same value shares one live request. Editing the field aborts it.
+    const controller = apiKeyProbeController?.signal.aborted === false ? apiKeyProbeController : new AbortController()
+    apiKeyProbeController = controller
+
+    renderApiKeyStatus(window, 'checking')
+    setValidateEnabled(window, false)
+    let result: CommitResult
+    try {
+      result = await getSemanticScholarClient()
+        .commitAndValidate(input.value, controller.signal)
+        .finally(() => {
+          // Controllers can outlive their requests, so only the newest operation may re-enable the button.
+          if (op === apiKeyOpSeq) syncValidateEnabled(window)
+        })
+    } catch (e) {
+      // The pane must never stick at "Checking…". Same stale-op guards as the success path.
+      ztoolkit.log(`API key validation failed unexpectedly: ${String(e)}`)
+      if (op === apiKeyOpSeq) syncValidateEnabled(window)
+      if (op !== apiKeyOpSeq) return
+      if (apiKeyDraftRevision !== revisionAtStart) return
+      renderApiKeyStatus(window, 'client_error')
+      return
+    }
+
+    // Ignore results superseded by a newer request or edit.
     if (op !== apiKeyOpSeq) return
     if (apiKeyDraftRevision !== revisionAtStart) return
-    renderApiKeyStatus(window, 'client_error')
-    return
+    if (normalizeApiKey(input.value).key !== result.normalizedKey) return
+    if (result.status === 'aborted') return
+    apiKeyDirty = false
+    // Show the cleaned key, so the field matches what actually gets sent.
+    if (input.value !== result.normalizedKey) input.value = result.normalizedKey
+    renderApiKeyStatus(window, result.status, { detail: result.detail, removed: result.removedCharacters })
   }
 
-  // Ignore results superseded by a newer request or edit.
-  if (op !== apiKeyOpSeq) return
-  if (apiKeyDraftRevision !== revisionAtStart) return
-  if (normalizeApiKey(input.value).key !== result.normalizedKey) return
-  if (result.status === 'aborted') return
-  apiKeyDirty = false
-  // Show the cleaned key, so the field matches what actually gets sent.
-  if (input.value !== result.normalizedKey) input.value = result.normalizedKey
-  renderApiKeyStatus(window, result.status, { detail: result.detail, removed: result.removedCharacters })
-}
+  function bindApiKeyField(window: Window): void {
+    const input = getApiKeyInput(window)
+    if (!input) return
 
-export function validateApiKeyUI(window: Window): Promise<void> {
-  return commitAndRender(window)
-}
-
-function bindApiKeyField(window: Window): void {
-  const input = getApiKeyInput(window)
-  if (!input) return
-
-  // Load the stored key before blur handling can persist the field.
-  input.value = normalizeApiKey(getPref('semanticScholarApiKey')).key
-  apiKeyDirty = false
-  apiKeyDraftRevision++
-
-  if (!isSemanticScholarAvailable()) {
-    // Degraded runtime. The key can't be validated or used, so disable the
-    // controls and skip the edit and validate listeners entirely.
-    input.disabled = true
-    setValidateEnabled(window, false)
-    renderApiKeyStatus(window, 'unavailable')
-    return
-  }
-
-  renderApiKeyStatus(window, input.value === '' ? 'empty' : 'neutral')
-  syncValidateEnabled(window)
-
-  input.addEventListener('input', () => {
-    apiKeyDirty = true
+    // Load the stored key before blur handling can persist the field.
+    input.value = normalizeApiKey(getPref('semanticScholarApiKey')).key
+    apiKeyDirty = false
     apiKeyDraftRevision++
-    apiKeyProbeController?.abort()
-    // Emptying the field also disables Validate, so say why instead of leaving the row blank.
-    renderApiKeyStatus(window, normalizeApiKey(input.value).key === '' ? 'empty' : 'neutral')
+
+    if (!isSemanticScholarAvailable()) {
+      // Degraded runtime. The key can't be validated or used, so disable the
+      // controls and skip the edit and validate listeners entirely.
+      input.disabled = true
+      setValidateEnabled(window, false)
+      renderApiKeyStatus(window, 'unavailable')
+      return
+    }
+
+    renderApiKeyStatus(window, input.value === '' ? 'empty' : 'neutral')
     syncValidateEnabled(window)
-  })
 
-  // Validate after focus leaves the whole group, not while it moves between these controls.
-  const group = window.document?.querySelector(`#${apiKeyGroupId}`)
-  group?.addEventListener('focusout', (event: Event) => {
-    const related = (event as FocusEvent).relatedTarget as Node | null
-    // No related target means focus left the document.
-    if (related && group.contains(related)) return
-    if (apiKeyDirty) void commitAndRender(window)
-  })
+    listen(input, 'input', () => {
+      apiKeyOpSeq++
+      apiKeyDirty = true
+      apiKeyDraftRevision++
+      apiKeyProbeController?.abort()
+      // Emptying the field also disables Validate, so say why instead of leaving the row blank.
+      renderApiKeyStatus(window, normalizeApiKey(input.value).key === '' ? 'empty' : 'neutral')
+      syncValidateEnabled(window)
+    })
 
-  input.addEventListener('keydown', (event: Event) => {
-    if ((event as KeyboardEvent).key === 'Enter') {
-      event.preventDefault()
-      void commitAndRender(window)
-    }
-  })
+    // Validate after focus leaves the whole group, not while it moves between these controls.
+    const group = window.document?.querySelector(`#${apiKeyGroupId}`)
+    listen(group, 'focusout', (event: Event) => {
+      const related = (event as FocusEvent).relatedTarget as Node | null
+      // No related target means focus left the document.
+      if (related && group?.contains(related)) return
+      if (apiKeyDirty) void commitAndRender(window)
+    })
 
-  // Save pending edits during teardown without starting a request.
-  window.addEventListener(
-    'unload',
-    () => {
-      if (apiKeyDirty) {
-        const el = getApiKeyInput(window)
-        if (el) setPref('semanticScholarApiKey', normalizeApiKey(el.value).key)
+    listen(input, 'keydown', (event: Event) => {
+      if ((event as KeyboardEvent).key === 'Enter') {
+        event.preventDefault()
+        void commitAndRender(window)
       }
-    },
-    { once: true },
-  )
-}
-
-/**
- * Validate the database-order field and, when asked, save it. Saving is the
- * caller's job rather than the validator's, so the validator stays pure and
- * returns a message id rather than rendered text.
- */
-export function validateDatabaseOrderUI(window: Window, andSave: boolean = true): void {
-  const input = byId<HTMLInputElement>(window, databaseInputId)
-  if (!input) return
-
-  const validation = validateDatabaseOrder(input.value || '')
-  applyMessage(window, databaseStatusId, validation.message)
-  setStatusTone(window, databaseStatusId, validation.valid ? 'ok' : 'error')
-
-  if (!andSave || !validation.valid) return
-  setPref('databaseOrder', validation.databases.join(','))
-  syncTitleLookupToggle(window)
-  // Someone saving an order that includes Semantic Scholar on a runtime that
-  // can't support it should hear about it right away, not at the next startup.
-  if (validation.databases.includes(SEMANTIC_SCHOLAR_DATABASE)) notifySemanticScholarUnavailable()
-}
-
-export function registerPrefsScripts(_window: Window) {
-  // See addon/content/preferences.xhtml onpaneload
-  if (!addon.data.prefs) {
-    addon.data.prefs = {
-      window: _window,
-    }
-  } else {
-    addon.data.prefs.window = _window
-  }
-  bindPrefEvents()
-}
-
-function syncTitleLookupToggle(window: Window): void {
-  const toggle = byId<XULCheckboxElement>(window, `${prefPrefix}-semanticScholarTitleLookup`)
-  if (!toggle) return
-  toggle.checked = getPref('semanticScholarTitleLookup') === true
-  toggle.disabled =
-    !isSemanticScholarAvailable() ||
-    !(getPref('databaseOrder') || '')
-      .split(',')
-      .map((x) => x.trim())
-      .includes(SEMANTIC_SCHOLAR_DATABASE)
-}
-
-function bindPrefEvents() {
-  const window = addon.data.prefs?.window
-  if (!window) return
-
-  const databaseOrderElement = byId<HTMLInputElement>(window, databaseInputId)
-  if (databaseOrderElement) {
-    databaseOrderElement.value = getPref('databaseOrder') || 'crossref'
-    databaseOrderElement.addEventListener('focusout', () => {
-      validateDatabaseOrderUI(window)
     })
   }
 
-  // Refresh the item tree columns so a colour change applies without a restart.
-  const useColorsRadioGroup = window.document?.querySelector(`#${prefPrefix}-useColors`)
-  useColorsRadioGroup?.addEventListener('command', () => {
-    Zotero.ItemTreeManager.refreshColumns()
-  })
+  /**
+   * Validate the database-order field and, when asked, save it. Saving is the
+   * caller's job rather than the validator's, so the validator stays pure and
+   * returns a message id rather than rendered text.
+   */
+  function validateDatabaseOrderUI(window: Window, andSave: boolean = true): void {
+    const input = byId<HTMLInputElement>(window, databaseInputId)
+    if (!input) return
 
-  syncTitleLookupToggle(window)
-  byId<XULCheckboxElement>(window, `${prefPrefix}-semanticScholarTitleLookup`)?.addEventListener('command', () => {
+    const validation = validateDatabaseOrder(input.value || '')
+    applyMessage(window, databaseStatusId, validation.message)
+    setStatusTone(window, databaseStatusId, validation.valid ? 'ok' : 'error')
+
+    if (!andSave || !validation.valid) return
+    setPref('databaseOrder', validation.databases.join(','))
+    syncTitleLookupToggle(window)
+    // Someone saving an order that includes Semantic Scholar on a runtime that
+    // can't support it should hear about it right away, not at the next startup.
+    if (validation.databases.includes(SEMANTIC_SCHOLAR_DATABASE)) notifySemanticScholarUnavailable()
+  }
+
+  function syncTitleLookupToggle(window: Window): void {
     const toggle = byId<XULCheckboxElement>(window, `${prefPrefix}-semanticScholarTitleLookup`)
-    if (toggle && !toggle.disabled) setPref('semanticScholarTitleLookup', toggle.checked)
-  })
-  bindApiKeyField(window)
+    if (!toggle) return
+    toggle.checked = getPref('semanticScholarTitleLookup') === true
+    toggle.disabled =
+      !isSemanticScholarAvailable() ||
+      !(getPref('databaseOrder') || '')
+        .split(',')
+        .map((x) => x.trim())
+        .includes(SEMANTIC_SCHOLAR_DATABASE)
+  }
+
+  function bindPrefEvents(window: Window) {
+    listen(byId(window, apiKeyValidateId), 'command', () => void commitAndRender(window))
+    listen(byId(window, prefPrefix + '-validate-databases'), 'command', () => validateDatabaseOrderUI(window))
+    const databaseOrderElement = byId<HTMLInputElement>(window, databaseInputId)
+    if (databaseOrderElement) {
+      databaseOrderElement.value = getPref('databaseOrder') || 'crossref'
+      listen(databaseOrderElement, 'focusout', () => {
+        validateDatabaseOrderUI(window)
+      })
+    }
+
+    syncTitleLookupToggle(window)
+    listen(byId(window, prefPrefix + '-semanticScholarTitleLookup'), 'command', () => {
+      const toggle = byId<XULCheckboxElement>(window, `${prefPrefix}-semanticScholarTitleLookup`)
+      if (toggle && !toggle.disabled) setPref('semanticScholarTitleLookup', toggle.checked)
+    })
+    bindApiKeyField(window)
+  }
 }

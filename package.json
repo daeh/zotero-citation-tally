@@ -1,6 +1,6 @@
 {
   "name": "zotero-citation-tally",
-  "version": "0.0.21",
+  "version": "0.0.22",
   "private": true,
   "description": "Plugin that tallies citation counts for Zotero items",
   "author": "Dae Houlihan <dev@daeh.info> (https://daeh.info)",
@@ -26,37 +26,39 @@
   "homepage": "https://github.com/daeh/zotero-citation-tally#readme",
   "scripts": {
     "start": "zotero-plugin serve",
-    "build": "zotero-plugin build && tsc --noEmit && node utils/patch-update-json.mjs && node utils/check-toolkit-bridges.ts",
+    "build": "zotero-plugin build && yarn typecheck && node utils/patch-update-json.mjs && node utils/check-toolkit-bridges.ts",
     "scaffold:release": "zotero-plugin release",
     "release:build": "yarn build && yarn lint:check",
     "lint": "NODE_ENV=production && prettier --config prettier.config.mjs --write . && eslint --config eslint.config.mjs --fix .",
-    "lint:check": "NODE_ENV=production && prettier --config prettier.config.mjs --check . && eslint --config eslint.config.mjs .",
+    "lint:check": "NODE_ENV=production && prettier --config prettier.config.mjs --check . && eslint --config eslint.config.mjs . --max-warnings 0",
     "lint:dev": "NODE_ENV=development && prettier --config prettier.config.mjs --write . && eslint --config eslint.config.mjs --fix .",
     "lint:repo": "NODE_ENV=repo && prettier --config prettier.config.mjs --write . && eslint --config eslint.config.mjs --fix .",
-    "scrub": "rm -rf node_modules .scaffold tsconfig.tsbuildinfo .yarn/install-state.gz",
-    "update-deps": "yarn set version stable && yarn upgrade-interactive",
+    "scrub": "rm -rf node_modules .scaffold .yarn/install-state.gz && node --input-type=module -e \"import {globSync,unlinkSync} from 'node:fs'; for(const f of globSync('*.tsbuildinfo')) unlinkSync(f)\"",
+    "update-deps": "yarn set version stable && yarn upgrade-interactive && yarn dedupe && node --test test/toolchain.test.mjs && yarn typecheck",
     "test": "zotero-plugin test",
-    "test:unit": "node --test 'test/**/*.test.ts'",
-    "test:live": "node --test 'test/live/**/*.live.ts'"
+    "test:unit": "node --test 'test/**/*.test.ts' 'test/**/*.test.mjs'",
+    "test:live": "node --test 'test/live/**/*.live.ts'",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p tsconfig.zotero-test.json && tsc --noEmit -p tsconfig.tools.json"
   },
   "dependencies": {
-    "zotero-plugin-toolkit": "6.0.0"
+    "zotero-plugin-toolkit": "7.0.0"
   },
   "devDependencies": {
-    "@stylistic/eslint-plugin": "^6.0.1",
-    "@types/node": "^26.6.11",
+    "@stylistic/eslint-plugin": "^6.1.0",
+    "@types/node": "^26.6.12",
+    "@typescript/native": "npm:typescript@7.1.2",
     "@zotero-plugin/eslint-config": "^0.6.10",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "eslint-import-resolver-typescript": "^4.4.6",
-    "eslint-plugin-import-x": "^4.19.0",
-    "prettier": "^3.10.2",
-    "typescript": "^6.0.3",
-    "typescript-eslint": "^8.74.0",
-    "zotero-plugin-scaffold": "^1.0.0-beta.1",
+    "eslint-plugin-import-x": "^4.20.4",
+    "prettier": "^3.10.3",
+    "typescript": "npm:@typescript/typescript6@6.0.2",
+    "typescript-eslint": "^8.77.0",
+    "zotero-plugin-scaffold": "^1.0.0-beta.4",
     "zotero-types": "4.1.3"
   },
   "resolutions": {
-    "pdfjs-dist": "npm:^4.10.0",
+    "pdfjs-dist": "npm:^6.5.438",
     "epubjs": "npm:^0.3.93"
   },
   "packageManager": "yarn@4.19.0"

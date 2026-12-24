@@ -5,6 +5,7 @@
  */
 
 var chromeHandle
+var startupGeneration = 0
 
 /**
  * Web APIs the bundle needs but Zotero's plugin sandbox omits. We resolve them
@@ -140,10 +141,10 @@ function installRuntimeBridge(context) {
   context.AbortController = capabilities ? capabilities.AbortController : makeUnavailableStub('AbortController')
   context.DOMException = capabilities ? capabilities.DOMException : makeUnavailableStub('DOMException')
   context.AbortSignal = capabilities ? capabilities.AbortSignal : makeUnavailableSignalStub()
-  // Only `.now()` is consumed by the bundle; Cu.now() is monotonic ms.
+  // Firefox 153 exposes the monotonic clock on ChromeUtils.
   context.performance = {
     now: function () {
-      return Components.utils.now()
+      return ChromeUtils.now()
     },
   }
   // Realm-independent microtask. A throwing callback shows up as an unhandled
@@ -167,7 +168,10 @@ function installRuntimeBridge(context) {
 function install(data, reason) {}
 
 async function startup({ id, version, resourceURI, rootURI }, reason) {
+  const generation = ++startupGeneration
   await Zotero.initializationPromise
+  // Disable may arrive before the bundle has installed its shutdown hook.
+  if (generation !== startupGeneration) return
 
   var aomStartup = Components.classes['@mozilla.org/addons/addon-manager-startup;1'].getService(
     Components.interfaces.amIAddonManagerStartup,
@@ -183,11 +187,16 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
    */
   const ctx = {
     rootURI,
+    Services,
   }
   installRuntimeBridge(ctx)
   ctx._globalThis = ctx
 
-  Services.scriptloader.loadSubScript(`${rootURI}/content/scripts/__addonRef__.js`, ctx)
+  Services.scriptloader.loadSubScriptWithOptions(`${rootURI}content/scripts/__addonRef__.js`, {
+    target: ctx,
+    allowUnsafeURL: true,
+    ignoreCache: true,
+  })
   await Zotero.__addonInstance__.hooks.onStartup()
 }
 
@@ -200,14 +209,11 @@ async function onMainWindowUnload({ window }, reason) {
 }
 
 async function shutdown({ id, version, resourceURI, rootURI }, reason) {
-  if (reason === APP_SHUTDOWN) {
-    return
-  }
-
+  startupGeneration++
   try {
     await Zotero.__addonInstance__?.hooks.onShutdown()
   } finally {
-    if (chromeHandle) {
+    if (reason !== APP_SHUTDOWN && chromeHandle) {
       chromeHandle.destruct()
       chromeHandle = null
     }

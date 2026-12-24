@@ -20,5 +20,5 @@ export function getPref<K extends keyof PluginPrefsMap>(key: K) {
  * @param value
  */
 export function setPref<K extends keyof PluginPrefsMap>(key: K, value: PluginPrefsMap[K]) {
-  return Zotero.Prefs.set(`${PREFS_PREFIX}.${key}`, value, true)
+  Zotero.Prefs.set(`${PREFS_PREFIX}.${key}`, value, true)
 }

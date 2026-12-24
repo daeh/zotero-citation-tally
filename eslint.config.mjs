@@ -12,25 +12,6 @@ const context = (() => {
   return 'default'
 })()
 
-// Project-wide src/ relaxations — preserve parity with the pre-preset lint
-// config. Tighten these incrementally in follow-up commits rather than as
-// part of infra migration.
-const srcRelaxations = {
-  '@typescript-eslint/no-unused-vars': 'off',
-  '@typescript-eslint/no-explicit-any': 'off',
-  '@typescript-eslint/ban-ts-comment': [
-    'warn',
-    {
-      'ts-expect-error': 'allow-with-description',
-      'ts-ignore': 'allow-with-description',
-      'ts-nocheck': 'allow-with-description',
-      'ts-check': 'allow-with-description',
-    },
-  ],
-  'no-useless-assignment': 'off',
-  'no-useless-escape': 'warn',
-}
-
 const projectFilesToIgnore = context === 'repository' ? [] : ['zotero-plugin.config.ts', '*.config.mjs']
 
 const baseConfig = zotero({
@@ -97,13 +78,14 @@ const baseConfig = zotero({
       rules: {
         'no-restricted-globals': [
           'error',
-          { name: 'window', message: 'Use `Zotero.getMainWindow()` instead.' },
-          { name: 'document', message: 'Use `Zotero.getMainWindow().document` instead.' },
-          { name: 'ZoteroPane', message: 'Use `Zotero.getActiveZoteroPane()` instead.' },
+          { name: 'window', message: 'Use the originating window or callback context.' },
+          { name: 'document', message: 'Use the originating window or callback context.' },
+          { name: 'ZoteroPane', message: 'Use the originating window or callback context.' },
           'Zotero_Tabs',
         ],
         '@typescript-eslint/consistent-type-imports': ['error', { prefer: 'type-imports' }],
-        ...srcRelaxations,
+        '@typescript-eslint/no-explicit-any': 'error',
+        '@typescript-eslint/no-unused-vars': 'error',
       },
     },
     {
@@ -119,18 +101,10 @@ if (!tsPlugin) throw new Error('@zotero-plugin/eslint-config did not register @t
 const typeChecked = tsPlugin.configs['flat/recommended-type-checked-only']
 if (!Array.isArray(typeChecked)) throw new Error('unexpected shape for recommended-type-checked-only')
 
-// Keep no-unsafe findings visible without making existing any usage fail linting.
-const noUnsafeWarn = Object.fromEntries(
-  Object.keys(Object.assign({}, ...typeChecked.filter((c) => c.rules).map((c) => c.rules)))
-    .filter((r) => r.startsWith('@typescript-eslint/no-unsafe-'))
-    .map((r) => [r, 'warn']),
-)
-
 export default defineConfig(baseConfig, {
   name: 'zotero-citation-tally/type-checked',
   files: ['src/**/*.{ts,mts,cts,tsx}'],
   ignores: ['src/modules/examples.ts'],
   extends: [typeChecked],
   languageOptions: { parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname } },
-  rules: { ...noUnsafeWarn },
 })

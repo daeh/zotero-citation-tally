@@ -16,7 +16,7 @@ jobs:
     if: github.event.release.prerelease == false
     steps:
       - name: Notify release
-        uses: apexskier/github-release-commenter@v1
+        uses: apexskier/github-release-commenter@e7813a9625eabd79a875b4bc4046cfcae377ab34 # v1.4.1
         continue-on-error: true
         with:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

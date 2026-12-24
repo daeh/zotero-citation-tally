@@ -1,6 +1,3 @@
-startup-begin = Citation Tally is loading
-startup-finish = Citation Tally is ready
-startup-progress = [{ $percent }%] { $message }
 menuitem-update-citation-tallies =
     .label = Update Citation Tallies
 menuitem-retally-outdated-citations =
@@ -10,9 +7,17 @@ prefs-table-title = Title
 prefs-table-detail = Detail
 
 # Progress window messages
+progress-queued = Citation update queued
+progress-retally-offline = Zotero is offline. Check your connection and try Retally again.
+progress-retally-running = Retally already running
+progress-offline = Maximum retries reached. Please check your connection.
 progress-getting-citation-tallies = Getting citation tallies
 progress-no-valid-items = No valid items selected for citation tally update.
 progress-items-updated = Citation tallies updated for { $count } items.
+progress-incomplete = Some items could not be loaded. { $count ->
+    [one] One item was updated.
+   *[other] { $count } items were updated.
+}
 progress-item-counter = Item { $current } of { $total }
 
 # Auto-update messages

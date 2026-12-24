@@ -343,6 +343,7 @@ export class SemanticScholarClientCore {
     for (;;) {
       const slot = await this.acquireSlot(ctx, identity, waitSignal, callerSignal)
       if (!slot.ok) return slot.result
+      if (this.isCancelled(callerSignal)) return { kind: 'aborted' }
 
       const timeout = this.deps.createTimeoutSignal(this.cfg.timeoutMs)
       const fetchSignal = this.composeFetchSignal(callerSignal, timeout.signal)
@@ -477,9 +478,8 @@ export class SemanticScholarClientCore {
     for (const ref of refs) {
       let ctx = this.deps.getKeyState.currentContext()
       let restarts = 0
-      let advance = false // move to the next identifier
 
-      while (!advance) {
+      for (;;) {
         const result = await this.requestS2(ref.paperId, ctx, callerSignal, { title })
 
         if (result.kind === 'aborted') throw new DOMException('Semantic Scholar lookup aborted', 'AbortError')
@@ -497,7 +497,6 @@ export class SemanticScholarClientCore {
           // The key is paused now; retry this identifier with the refreshed context.
           if (++restarts > this.cfg.maxContextRestarts) {
             sawApiError = true
-            advance = true
             break
           }
           ctx = this.deps.getKeyState.currentContext()
@@ -512,14 +511,15 @@ export class SemanticScholarClientCore {
         if (status === 404 && title !== undefined) return { count: -1, status: 'no_title_match' }
         if (status === 404) {
           sawNotFound = true
-          advance = true
           break
         }
         if (status >= 200 && status < 300) {
           let body = result.bodyText
           if (title !== undefined) {
             try {
-              body = JSON.stringify(JSON.parse(body)?.data?.[0]) ?? ''
+              const payload: unknown = JSON.parse(body)
+              const data = payload && typeof payload === 'object' && 'data' in payload ? payload.data : undefined
+              body = Array.isArray(data) ? (JSON.stringify(data[0]) ?? '') : ''
             } catch {
               body = ''
             }
@@ -527,12 +527,10 @@ export class SemanticScholarClientCore {
           const count = parseCitationCount(body)
           if (count !== null) return { count, status: 'success' }
           sawTransient = true // malformed 2xx is a protocol failure, not "not found"
-          advance = true
           break
         }
         if (status === 400 || status === 422) {
           sawApiError = true // identifier-specific; try the next identifier
-          advance = true
           break
         }
         return { count: -1, status: 'api_error', message: `Unexpected HTTP ${status}` }

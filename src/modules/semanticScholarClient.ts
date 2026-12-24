@@ -77,9 +77,10 @@ class SemanticScholarClient {
   private keyState: KeyState = initialKeyState()
   private lastObservedKey = ''
   private readonly shutdownController = new AbortController()
+  private warningOwner?: Window
   private warningToast: { close: () => void } | null = null
   private observerId: symbol | null = null
-  private readonly inFlightProbes = new Map<string, Promise<ProbeOutcome>>()
+  private readonly inFlightProbes = new Map<string, { signal?: AbortSignal; result: Promise<ProbeOutcome> }>()
   private readonly core: SemanticScholarClientCore
 
   constructor() {
@@ -94,7 +95,7 @@ class SemanticScholarClient {
       currentContext: () => this.currentContext(),
     }
     const deps: S2CoreDeps = {
-      fetch: (url, init) => fetch(url, init),
+      fetch: (url, init) => (addon.api.testing?.fetch ?? fetch)(url, init),
       paperBaseUrl: S2_PAPER_BASE,
       userAgent: USER_AGENT,
       monotonicNow,
@@ -188,6 +189,7 @@ class SemanticScholarClient {
         closeTime: -1,
       })
       toast.createLine({ text: getString('semantic-scholar-key-rejected'), type: 'fail' }).show()
+      this.warningOwner = win
       this.warningToast = toast
       this.keyState = markWarned(this.keyState, ref)
     } catch (e) {
@@ -204,7 +206,9 @@ class SemanticScholarClient {
     }
   }
 
-  closeWarning(): void {
+  closeWarning(owner?: Window): void {
+    if (owner && owner !== this.warningOwner) return
+    this.warningOwner = undefined
     if (this.warningToast !== null) {
       try {
         this.warningToast.close()
@@ -288,11 +292,14 @@ class SemanticScholarClient {
 
     const dedupeKey = `${generation}:${normalizedKey}`
     let probe = this.inFlightProbes.get(dedupeKey)
-    if (probe === undefined) {
-      probe = this.probe(normalizedKey, generation, callerSignal).finally(() => this.inFlightProbes.delete(dedupeKey))
+    if (!probe || probe.signal !== callerSignal || probe.signal?.aborted) {
+      const result = this.probe(normalizedKey, generation, callerSignal).finally(() => {
+        if (this.inFlightProbes.get(dedupeKey)?.result === result) this.inFlightProbes.delete(dedupeKey)
+      })
+      probe = { result, signal: callerSignal }
       this.inFlightProbes.set(dedupeKey, probe)
     }
-    const outcome = await probe
+    const outcome = await probe.result
     return { ...outcome, normalizedKey, generation, removedCharacters }
   }
 
@@ -347,8 +354,8 @@ export function flushPendingSemanticScholarWarning(): void {
   if (!stopped) instance?.flushPendingWarning()
 }
 
-export function closeSemanticScholarWarning(): void {
-  instance?.closeWarning()
+export function closeSemanticScholarWarning(owner?: Window): void {
+  instance?.closeWarning(owner)
 }
 
 /**

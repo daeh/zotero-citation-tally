@@ -17,6 +17,8 @@
  * Keep this module free of runtime Zotero dependencies.
  */
 
+import { cancellation, type WorkScope } from './work.ts'
+
 /** A timeout signal plus the disposer that stops its timer. */
 export interface TimeoutSignal {
   signal: AbortSignal
@@ -81,46 +83,61 @@ export interface DeadlineOptions {
    */
   canAbort: boolean
   fetchImpl?: typeof fetch
+  scope?: WorkScope
 }
 
-/**
- * `fetch` with a deadline, degrading safely when the runtime has no usable
- * `AbortController`.
- *
- * With abort support the request is genuinely cancelled and shutdown propagates
- * into it. Without it, the caller is released on time and the in-flight request
- * is abandoned -- worse, but far better than blocking the queue forever, and it
- * keeps Crossref and INSPIRE working in degraded mode.
- */
-export async function fetchWithDeadline(
+/** The deadline includes consuming the body. A stalled body must release the worker even without native abort. */
+export function fetchWithDeadline(
   url: string,
   init: RequestInit | undefined,
   options: DeadlineOptions,
-): Promise<Response> {
-  const doFetch = options.fetchImpl ?? fetch
-
-  if (!options.canAbort) {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const deadline = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error(`Request timed out after ${options.timeoutMs}ms`))
-      }, options.timeoutMs)
-    })
-    const request = doFetch(url, init)
-    // The abandoned request must not surface as an unhandled rejection.
-    request.catch(() => undefined)
-    try {
-      return await Promise.race([request, deadline])
-    } finally {
-      clearTimeout(timer)
-    }
+): Promise<Response>
+export function fetchWithDeadline<T>(
+  url: string,
+  init: RequestInit | undefined,
+  options: DeadlineOptions,
+  consume: (response: Response) => Promise<T>,
+): Promise<T>
+export async function fetchWithDeadline<T>(
+  url: string,
+  init: RequestInit | undefined,
+  options: DeadlineOptions,
+  consume?: (response: Response) => Promise<T>,
+): Promise<T | Response> {
+  const { scope, timeoutMs, shutdownSignal, canAbort } = options
+  scope?.check()
+  const controller = canAbort ? new AbortController() : undefined
+  const end = Promise.withResolvers<never>()
+  function stop(reason: Error) {
+    end.reject(reason)
+    controller?.abort(reason)
   }
-
-  const timeout = createTimeoutSignal(options.timeoutMs)
-  const signals = options.shutdownSignal ? [options.shutdownSignal, timeout.signal] : [timeout.signal]
+  const onStop = () => stop(cancellation())
+  const unsubscribe = scope?.subscribe(onStop)
+  const signals = [shutdownSignal, init?.signal].filter((s): s is AbortSignal => !!s)
+  const timer = setTimeout(() => {
+    const error = new Error('Request timed out after ' + timeoutMs + 'ms')
+    error.name = 'TimeoutError'
+    stop(error)
+  }, timeoutMs)
   try {
-    return await doFetch(url, { ...init, signal: combineAbortSignals(signals) })
+    for (const signal of signals) {
+      if (signal.aborted) throw cancellation()
+      signal.addEventListener('abort', onStop, { once: true })
+    }
+    const request = async () => {
+      const response = await (options.fetchImpl ?? fetch)(
+        url,
+        controller ? { ...init, signal: controller.signal } : init,
+      )
+      scope?.check()
+      return consume ? consume(response) : response
+    }
+    // Race observes a late rejection even if the native transport cannot be aborted.
+    return await Promise.race([request(), end.promise])
   } finally {
-    timeout.dispose()
+    clearTimeout(timer)
+    unsubscribe?.()
+    for (const signal of signals) signal.removeEventListener('abort', onStop)
   }
 }

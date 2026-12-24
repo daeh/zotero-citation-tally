@@ -19,6 +19,9 @@ export async function runtimeSelfTest(): Promise<RuntimeSelfTestResult> {
   const provider = _globalThis.__runtimeBridgeReport?.provider ?? 'missing-report'
   const checks: Record<string, boolean> = {}
   try {
+    const start = performance.now()
+    checks.monotonicClock = Number.isFinite(start) && performance.now() >= start
+
     const controller = new AbortController()
     checks.construct = controller.signal.aborted === false
 
