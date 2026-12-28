@@ -44,7 +44,7 @@
     "zotero-plugin-toolkit": "7.0.0"
   },
   "devDependencies": {
-    "@stylistic/eslint-plugin": "^6.1.0",
+    "@stylistic/eslint-plugin": "^6.1.1",
     "@types/node": "^26.6.12",
     "@typescript/native": "npm:typescript@7.1.2",
     "@zotero-plugin/eslint-config": "^0.6.10",
